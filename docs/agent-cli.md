@@ -61,7 +61,7 @@ lazygtd assign 12 7 agent
 lazygtd instruct 12 8 "再現手順を整理する"
 ```
 
-`meta ID REV FIELD VALUE` の FIELD は `due` `follow_up` `who` `then` `watch` `outcome` `short` `links` `since` `source`。
+`meta ID REV FIELD VALUE` の FIELD は `due` `follow_up` `who` `then` `watch` `outcome` `short` `links` `since` `source` `workspace`（[作業場所の候補の名前](workspaces.md)）。
 空の VALUE で欄を消す。
 
 ## 閉じる・開き直す
@@ -119,7 +119,7 @@ lazygtd reply 12 11 --as agent --body-file report.md --by researcher
   "planning": {
     "due": null, "calendar_action": false, "since": "2026-11-20",
     "follow_up": "2026-12-01", "who": "レビュアー", "then": null, "watch": null,
-    "outcome": null, "short": null, "links": [], "source": "https://example.invalid/pr/1"
+    "outcome": null, "short": null, "links": [], "source": "https://example.invalid/pr/1", "workspace": null
   },
   "project_id": null, "agent_review": false, "agent_active": false
 }

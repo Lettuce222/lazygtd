@@ -36,6 +36,8 @@ pub struct Meta {
     pub short: Option<String>,
     pub links: Vec<String>,
     pub source: Option<String>,
+    /// The agent configuration's workspace candidate chosen for this item.
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -58,6 +60,7 @@ pub enum PlanField {
     Links,
     Since,
     Source,
+    Workspace,
 }
 
 impl PlanField {
@@ -73,6 +76,7 @@ impl PlanField {
             "links" => Self::Links,
             "since" => Self::Since,
             "source" => Self::Source,
+            "workspace" => Self::Workspace,
             _ => return Err(StoreError::Invalid("unknown planning field")),
         })
     }
@@ -89,6 +93,7 @@ impl PlanField {
             Self::Links => "links",
             Self::Since => "since",
             Self::Source => "source",
+            Self::Workspace => "workspace",
         }
     }
 }
@@ -184,6 +189,15 @@ pub fn check_box(field: PlanField, box_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A workspace candidate name from the agent configuration.
+pub fn valid_workspace_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Validate a planning value and return the JSON stored for it (`null` clears).
 pub fn normalize(field: PlanField, value: &str) -> Result<serde_json::Value> {
     let s = value.trim();
@@ -206,6 +220,14 @@ pub fn normalize(field: PlanField, value: &str) -> Result<serde_json::Value> {
             if !valid_date(s) {
                 return Err(StoreError::Invalid(
                     "use a real calendar date in YYYY-MM-DD format",
+                ));
+            }
+            serde_json::json!(s)
+        }
+        PlanField::Workspace => {
+            if !valid_workspace_name(s) {
+                return Err(StoreError::Invalid(
+                    "workspace must be a configured name: 1-64 ASCII letters, digits, '.', '_' or '-'",
                 ));
             }
             serde_json::json!(s)

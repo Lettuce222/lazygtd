@@ -151,6 +151,9 @@ impl Provider {
         if let Some(model) = launch.model {
             cmd.args(["--model", model]);
         }
+        if let (Self::Claude, Some(name)) = (self, launch.worktree) {
+            cmd.args(["--worktree", name]);
+        }
         if matches!(self, Self::Codex) {
             // The resume command otherwise inherits the previous workspace.
             cmd.arg("-C").arg(launch.workspace);
@@ -231,6 +234,8 @@ struct Launch<'a> {
     resume: Option<&'a str>,
     /// Session name for a background launch (Claude Code `--bg`).
     background: Option<&'a str>,
+    /// Git worktree name for Claude Code `--worktree`.
+    worktree: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -254,7 +259,29 @@ struct ConfigFile {
     #[serde(default)]
     background: bool,
     max_parallel: Option<usize>,
+    #[serde(default)]
+    workspaces: Vec<WorkspaceFile>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceFile {
+    name: String,
+    path: PathBuf,
+    #[serde(default)]
+    worktree: bool,
+}
+
+/// A workspace an item may choose by name (`meta ID REV workspace NAME`).
+#[derive(Clone, Debug)]
+struct Candidate {
+    name: String,
+    path: PathBuf,
+    worktree: bool,
+}
+
+/// Upper bound for workspace candidates in one configuration.
+const MAX_WORKSPACES: usize = 32;
 
 #[derive(Clone)]
 pub struct Config {
@@ -274,6 +301,11 @@ pub struct Config {
     max_parallel: usize,
     /// Where Claude Code keeps transcripts (`projects/*/<session>.jsonl`).
     claude_home: Option<PathBuf>,
+    default_workspace: PathBuf,
+    workspaces: Vec<Candidate>,
+    /// Set once the configuration is resolved for an item.
+    workspace_name: Option<String>,
+    worktree: Option<String>,
 }
 
 /// Upper bound for `max_parallel`.
@@ -312,6 +344,17 @@ fn rules_file(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+fn workspace_dir(path: &Path) -> Result<PathBuf> {
+    if !local_launch_path(path) || !path.is_dir() {
+        return Err("agent workspace must be an existing absolute local directory".into());
+    }
+    let workspace = path.canonicalize()?;
+    if !local_launch_path(&workspace) {
+        return Err("agent workspace resolves to an unsafe or non-local path".into());
+    }
+    Ok(workspace)
 }
 
 fn display_safe(path: &Path) -> bool {
@@ -415,11 +458,19 @@ fn controlled_env(
 impl Config {
     pub fn destination(&self) -> String {
         format!(
-            "{}{} / {} / {} / {}{}",
+            "{}{} / {} / {}{}{} / {}{}",
             self.provider.name(),
             if self.trusted() { " (trusted)" } else { "" },
             self.model.as_deref().unwrap_or("default model"),
+            self.workspace_name
+                .as_ref()
+                .map(|name| format!("{name}: "))
+                .unwrap_or_default(),
             self.workspace.display(),
+            self.worktree
+                .as_ref()
+                .map(|name| format!(" (worktree {name})"))
+                .unwrap_or_default(),
             self.executable.display(),
             self.resume_session
                 .as_ref()
@@ -517,12 +568,31 @@ impl Config {
                 return Err("resume_session must be a canonical lowercase UUID".into());
             }
         }
-        if !local_launch_path(&config.workspace) || !config.workspace.is_dir() {
-            return Err("agent workspace must be an existing absolute local directory".into());
+        let workspace = workspace_dir(&config.workspace)?;
+        if config.workspaces.len() > MAX_WORKSPACES {
+            return Err(format!("workspaces allows up to {MAX_WORKSPACES} candidates").into());
         }
-        let workspace = config.workspace.canonicalize()?;
-        if !local_launch_path(&workspace) {
-            return Err("agent workspace resolves to an unsafe or non-local path".into());
+        let mut workspaces: Vec<Candidate> = Vec::new();
+        for candidate in &config.workspaces {
+            if !crate::planning::valid_workspace_name(&candidate.name) {
+                return Err(
+                    "workspace names use 1-64 ASCII letters, digits, '.', '_' or '-'".into(),
+                );
+            }
+            if workspaces.iter().any(|c| c.name == candidate.name) {
+                return Err(format!("workspace {} is listed twice", candidate.name).into());
+            }
+            if candidate.worktree
+                && (!matches!(config.provider, Provider::Claude)
+                    || config.mode != LaunchMode::Trusted)
+            {
+                return Err("worktree requires provider: claude and mode: trusted".into());
+            }
+            workspaces.push(Candidate {
+                name: candidate.name.clone(),
+                path: workspace_dir(&candidate.path)?,
+                worktree: candidate.worktree,
+            });
         }
         if let Some(model) = &config.model
             && (model.is_empty()
@@ -602,7 +672,7 @@ impl Config {
             provider: config.provider,
             executable,
             executable_metadata,
-            workspace,
+            workspace: workspace.clone(),
             model: config.model,
             mode: config.mode,
             allow_file_reads: config.allow_file_reads,
@@ -614,8 +684,46 @@ impl Config {
             background: config.background,
             max_parallel,
             claude_home,
+            default_workspace: workspace.clone(),
+            workspaces,
+            workspace_name: None,
+            worktree: None,
         };
         config.session_request()?;
+        config.verify_launch_paths()?;
+        for candidate in &config.workspaces {
+            config.choose(candidate).verify_launch_paths()?;
+        }
+        Ok(config)
+    }
+
+    fn choose(&self, candidate: &Candidate) -> Self {
+        Self {
+            workspace: candidate.path.clone(),
+            workspace_name: Some(candidate.name.clone()),
+            ..self.clone()
+        }
+    }
+
+    /// The configuration for one item: its chosen workspace candidate, or the
+    /// default `workspace` when it chose none. A name that is not a candidate
+    /// is refused rather than guessed.
+    pub fn for_item(&self, item: &Item) -> Result<Self> {
+        let Some(name) = item.planning.workspace.as_deref() else {
+            return Ok(Self {
+                workspace: self.default_workspace.clone(),
+                workspace_name: None,
+                worktree: None,
+                ..self.clone()
+            });
+        };
+        let candidate = self
+            .workspaces
+            .iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| format!("workspace {name} is not in the agent configuration"))?;
+        let mut config = self.choose(candidate);
+        config.worktree = candidate.worktree.then(|| format!("lazygtd-{}", item.id));
         config.verify_launch_paths()?;
         Ok(config)
     }
@@ -776,12 +884,14 @@ impl Config {
             session_mode: self.session_mode,
             resume: self.resume_session.as_deref(),
             background,
+            worktree: self.worktree.as_deref(),
         }
     }
 }
 
 pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
     let item = store.show(id)?;
+    let config = &config.for_item(&item)?;
     if let Some(scope) = config.session_request()? {
         store.check_session(id, config.provider.name(), scope)?;
     }
@@ -790,6 +900,7 @@ pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
         serde_json::to_string_pretty(&serde_json::json!({
             "provider": config.provider, "workspace": config.workspace, "model": config.model,
             "id": id, "revision": item.revision, "assignee": item.assignee, "prompt": store.agent_prompt(id)?,
+            "workspace_name": config.workspace_name, "worktree": config.worktree,
             "executable": config.executable, "allow_file_reads": config.allow_file_reads(),
             "mode": config.mode_name(), "warning": TRUST_WARNING,
             "trusted_warning": config.trusted().then_some(TRUSTED_WARNING),
@@ -831,6 +942,7 @@ pub fn run_verified(
     config: &Config,
     expected: Option<&str>,
 ) -> Result<Option<crate::store::AgentRun>> {
+    let config = &config.for_item(&store.show(id)?)?;
     if let Some(expected) = expected
         && store.agent_prompt(id)? != expected
     {
@@ -1402,6 +1514,7 @@ mod tests {
             session_mode: SessionMode::Ephemeral,
             resume: None,
             background: None,
+            worktree: None,
         }
     }
 

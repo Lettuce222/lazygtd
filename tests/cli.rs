@@ -955,3 +955,124 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
     too_many["max_parallel"] = json!(99);
     rejected(too_many, "max_parallel must be 1 to");
 }
+
+#[cfg(unix)]
+#[test]
+fn items_choose_a_configured_workspace_and_optional_worktree() {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let [default, alpha, beta] = ["ws", "alpha", "beta"].map(|name| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    });
+    let record = root.join("args.txt");
+    let exe = root.join("claude");
+    fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\npwd > {rec}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {rec}; done\nprintf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"synthetic report\",\"permission_denials\":[]}}'\n",
+            rec = record.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = root.join("agent.db");
+    let config = root.join("agent.json");
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config_arg = config.to_str().unwrap();
+    let base = json!({"provider":"claude","executable":exe,"workspace":default,"mode":"trusted",
+        "workspaces":[{"name":"alpha","path":alpha},{"name":"beta","path":beta,"worktree":true}]});
+    fs::write(&config, base.to_string()).unwrap();
+    let task = |meta: Option<&str>| {
+        let mut args = vec!["add", "Synthetic task", "--assignee", "agent"];
+        if let Some(meta) = meta {
+            args.extend(["--meta", meta]);
+        }
+        let id = json(lazygtd(&args))["id"].to_string();
+        json(lazygtd(&["instruct", &id, "1", "synthetic directions"]));
+        id
+    };
+    let run = |id: &str| -> Vec<String> {
+        json(lazygtd(&["agent-run", id, "2", config_arg, "--send"]));
+        fs::read_to_string(&record)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let chosen = task(Some("workspace=beta"));
+    assert_eq!(
+        json(lazygtd(&["show", &chosen]))["planning"]["workspace"],
+        "beta"
+    );
+    let preview = json(lazygtd(&["agent-preview", &chosen, config_arg]));
+    assert_eq!(preview["workspace"], json!(beta));
+    assert_eq!(preview["workspace_name"], "beta");
+    assert_eq!(preview["worktree"], format!("lazygtd-{chosen}"));
+    let args = run(&chosen);
+    assert_eq!(args[0], beta.to_str().unwrap());
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--worktree" && w[1] == format!("lazygtd-{chosen}"))
+    );
+
+    let plain = task(Some("workspace=alpha"));
+    let args = run(&plain);
+    assert_eq!(args[0], alpha.to_str().unwrap());
+    assert!(!args.iter().any(|a| a == "--worktree"));
+
+    let unset = task(None);
+    let preview = json(lazygtd(&["agent-preview", &unset, config_arg]));
+    assert_eq!(preview["workspace"], json!(default));
+    assert!(preview["worktree"].is_null());
+    assert_eq!(run(&unset)[0], default.to_str().unwrap());
+
+    // A name the configuration does not list is refused before any launch.
+    let unknown = task(Some("workspace=gamma"));
+    fails(
+        lazygtd(&["agent-preview", &unknown, config_arg]),
+        "workspace gamma is not in the agent configuration",
+    );
+    fails(
+        lazygtd(&["agent-run", &unknown, "2", config_arg, "--send"]),
+        "not in the agent configuration",
+    );
+    assert!(json(lazygtd(&["agent-status", &unknown])).is_null());
+    fails(
+        lazygtd(&["add", "Bad name", "--meta", "workspace=../x"]),
+        "workspace must be a configured name",
+    );
+
+    let rejected = |value: Value, message: &str| {
+        fs::write(&config, value.to_string()).unwrap();
+        fails(lazygtd(&["agent-preview", &unset, config_arg]), message);
+    };
+    let mut readonly = base.clone();
+    readonly["mode"] = json!("readonly");
+    rejected(
+        readonly,
+        "worktree requires provider: claude and mode: trusted",
+    );
+    let mut twice = base.clone();
+    twice["workspaces"][1]["name"] = json!("alpha");
+    rejected(twice, "workspace alpha is listed twice");
+    let mut missing = base.clone();
+    missing["workspaces"][0]["path"] = json!(root.join("missing"));
+    rejected(missing, "existing absolute local directory");
+    let mut relative = base.clone();
+    relative["workspaces"][0]["path"] = json!("alpha");
+    rejected(relative, "existing absolute local directory");
+}
