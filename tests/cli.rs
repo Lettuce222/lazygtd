@@ -1324,3 +1324,135 @@ fn answers_to_a_run_resume_its_session_once_it_stops() {
         "no answer to deliver",
     );
 }
+
+#[test]
+fn question_wait_returns_the_answer_or_deny_when_it_expires() {
+    use serde_json::json;
+    use std::fs;
+    let t = Temp::new();
+    let question = t.0.join("permission.json");
+    fs::write(
+        &question,
+        json!({"kind": "permission", "title": "Run the synthetic tool?", "body": "Synthetic"})
+            .to_string(),
+    )
+    .unwrap();
+    let q = question.to_str().unwrap();
+    let db = |args: &[&str]| t.run(&[&["--db", "agent.db"], args].concat());
+
+    let expired = json(db(&["question-wait", q, "--timeout", "1"]));
+    assert_eq!(
+        (expired["decision"].as_str(), expired["expired"].as_bool()),
+        (Some("deny"), Some(true))
+    );
+    let closed = expired["id"].to_string();
+    fails(db(&["questions", &closed, "1"]), "期限");
+
+    let answered = |answer: &[&str]| {
+        let waiting = Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &t.0)
+            .current_dir(&t.0)
+            .args(["--db", "agent.db", "question-wait", q, "--timeout", "30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let id = loop {
+            let listed = json(db(&["questions"]));
+            if let Some(id) = listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|q| q["kind"] == "permission")
+                .map(|q| q["id"].to_string())
+            {
+                break id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let args = answer
+            .iter()
+            .map(|a| if *a == "ID" { id.as_str() } else { a })
+            .collect::<Vec<_>>();
+        assert!(db(&args).status.success());
+        let out = waiting.wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let allow = answered(&["questions", "ID", "1"]);
+    assert_eq!(
+        (allow["decision"].as_str(), allow["expired"].as_bool()),
+        (Some("allow"), Some(false))
+    );
+    let deny = answered(&["question-reason", "ID", "not on this branch"]);
+    assert_eq!(deny["decision"], "deny");
+    assert_eq!(deny["reason"], "not on this branch");
+    assert_eq!(answered(&["questions", "ID", "4"])["decision"], "ask");
+
+    fs::write(
+        &question,
+        json!({"kind": "desk", "title": "Synthetic", "body": "Synthetic"}).to_string(),
+    )
+    .unwrap();
+    fails(
+        db(&["question-wait", q, "--timeout", "5"]),
+        "kind permission",
+    );
+    fails(db(&["question-wait", q, "--timeout", "181"]), "1 to 180");
+}
+
+#[test]
+fn send_and_approval_questions_carry_a_checked_draft_and_command() {
+    use serde_json::json;
+    use std::fs;
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let draft = root.join("draft.md");
+    fs::write(&draft, "Synthetic draft\n").unwrap();
+    // sha256 of "Synthetic draft\n"
+    let digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b"Synthetic draft\n")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let import = |value: Value| {
+        let path = root.join("q.json");
+        fs::write(&path, value.to_string()).unwrap();
+        t.run(&[
+            "--db",
+            "agent.db",
+            "question-import",
+            path.to_str().unwrap(),
+        ])
+    };
+    let send = json!({"kind": "send", "title": "Post the synthetic comment?", "body": "Synthetic",
+        "destination": "example.invalid/pr/1", "draft_path": draft, "draft_sha256": digest,
+        "command": "synthetic-post --body-file draft.md"});
+    assert!(import(send.clone()).status.success());
+    let listed = json(t.run(&["--db", "agent.db", "questions"]));
+    assert_eq!(listed[0]["kind"], "send");
+    assert_eq!(listed[0]["draft_sha256"], digest.as_str());
+    assert_eq!(listed[0]["destination"], "example.invalid/pr/1");
+    assert_eq!(listed[0]["choices"][0]["label"], "送る（承認）");
+
+    let mut wrong = send.clone();
+    wrong["draft_sha256"] = json!("0".repeat(64));
+    fails(import(wrong), "draft_sha256");
+    let mut no_digest = send.clone();
+    no_digest.as_object_mut().unwrap().remove("draft_sha256");
+    fails(import(no_digest), "draft_sha256");
+    let mut relative = send.clone();
+    relative["draft_path"] = json!("draft.md");
+    fails(import(relative), "絶対パス");
+    fails(
+        import(json!({"kind": "desk", "title": "x", "body": "x", "command": "synthetic"})),
+        "承認と送信の確認の問いだけ",
+    );
+    assert!(
+        import(json!({"kind": "approval", "title": "Run?", "body": "x",
+            "command": "synthetic-tool --apply", "draft_path": draft}))
+        .status
+        .success()
+    );
+}

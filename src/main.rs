@@ -1,4 +1,5 @@
 mod agent;
+mod approval_hook;
 mod approval_server;
 mod background;
 mod claude_review;
@@ -132,6 +133,8 @@ struct Desk {
     /// A background-session check in flight, and when the last one started.
     polling: Option<mpsc::Receiver<String>>,
     last_poll: Option<Instant>,
+    /// The send question whose draft is on screen, with that draft's sha256.
+    shown_draft: Option<(i64, String)>,
     can_confirm: bool,
     edit_request: Option<Item>,
     question_scroll: u16,
@@ -171,6 +174,7 @@ impl Desk {
             outgoing: None,
             polling: None,
             last_poll: None,
+            shown_draft: None,
             can_confirm: false,
             edit_request: None,
             question_scroll: 0,
@@ -587,7 +591,9 @@ impl Desk {
                     KeyCode::Char('1')
                         if matches!(
                             q.kind,
-                            questions::Kind::Approval | questions::Kind::Permission
+                            questions::Kind::Approval
+                                | questions::Kind::Permission
+                                | questions::Kind::Send
                         ) && self.question_scroll < self.question_end =>
                     {
                         self.status = "PageDownで問いと選択肢の全文を確認してください".into()
@@ -604,7 +610,10 @@ impl Desk {
                         )
                     }
                     KeyCode::Char('t')
-                        if matches!(q.kind, questions::Kind::Desk | questions::Kind::Worker) =>
+                        if matches!(
+                            q.kind,
+                            questions::Kind::Desk | questions::Kind::Worker | questions::Kind::Send
+                        ) =>
                     {
                         self.mode = Mode::QuestionText(q.id, false, String::new())
                     }
@@ -999,7 +1008,47 @@ impl Desk {
     }
 
     fn answer(&mut self, id: i64, answer: questions::Answer<'_>) {
+        let question = self.questions.iter().find(|q| q.id == id).cloned();
+        let approving = question.filter(|q| {
+            matches!(q.kind, questions::Kind::Approval | questions::Kind::Send)
+                && answer == questions::Answer::Choice(1)
+        });
+        if let Some(q) = approving
+            .as_ref()
+            .filter(|q| q.kind == questions::Kind::Send)
+        {
+            // Approve only the exact draft that was on screen and registered.
+            let current = q
+                .draft_path
+                .as_deref()
+                .and_then(|path| questions::read_draft(path).ok())
+                .map(|(_, digest)| digest);
+            let shown = self
+                .shown_draft
+                .as_ref()
+                .filter(|(question, _)| *question == q.id)
+                .map(|(_, digest)| digest);
+            if current.is_none() || current != q.draft_sha256 || shown != current.as_ref() {
+                self.status = "下書きが表示や登録のあとに変わりました。承認していません".into();
+                return;
+            }
+        }
         self.status = match self.store.answer(id, answer, questions::now()) {
+            Ok(()) if approving.is_some() => {
+                let q = approving.expect("checked above");
+                let choice = q.choices[0].clone();
+                let outcome = match self.agent_config.as_ref().and_then(agent::Config::on_approval) {
+                    Some(hook) => approval_hook::call(hook, &q, &choice),
+                    None => approval_hook::Outcome {
+                        status: None,
+                        note: "on_approval が設定されていないため、承認は記録だけです（書けていません）".into(),
+                    },
+                };
+                let _ = self
+                    .store
+                    .set_hook_result(id, outcome.status, &outcome.note);
+                outcome.note
+            }
             Ok(()) if self.store.delivery(id).is_ok_and(|d| d.is_some()) => {
                 self.last_poll = None;
                 if self.agent_config.is_some() {
@@ -1356,6 +1405,15 @@ impl Desk {
                     Err(e) => summary.push_str(&format!("\n\n実行状況の取得に失敗: {e}")),
                     Ok(None) => {}
                 }
+                for h in self.store.hook_results(x.id).unwrap_or_default() {
+                    summary.push_str(&format!(
+                        "\n{} #{}「{}」: {}",
+                        h.kind.label(),
+                        h.question,
+                        h.title,
+                        h.note.as_deref().unwrap_or("")
+                    ));
+                }
                 for d in self.store.deliveries(x.id).unwrap_or_default() {
                     let state = match d.state.as_str() {
                         "pending" => "実行が止まったら送ります".to_owned(),
@@ -1479,9 +1537,28 @@ impl Desk {
                 if let Some(q)=self.questions.iter().find(|q|q.id==*id){
                     let deadline=q.deadline.map(|d|format!("　残り{}秒",d.saturating_sub(questions::now()))).unwrap_or_default();
                     let opts=q.choices.iter().map(|o|format!("{}: {}{}",o.id,o.label,if o.recommended{"（推奨）"}else{""})).collect::<Vec<_>>().join("\n");
-                    let text=if matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker){"　t: 自由記入"}else{""};
+                    let text=match q.kind {questions::Kind::Desk|questions::Kind::Worker=>"　t: 自由記入",questions::Kind::Send=>"　t: 直しを頼む",_=>""};
+                    let mut attached=String::new();
+                    if let Some(destination)=&q.destination { attached.push_str(&format!("\n\n送り先: {destination}")); }
+                    if let Some(command)=&q.command { attached.push_str(&format!("\n\n実行するコマンド（全文）:\n```\n{command}\n```")); }
+                    if let Some(path)=&q.draft_path { attached.push_str(&format!("\n\n下書き: {path}")); }
+                    if q.kind==questions::Kind::Send {
+                        self.shown_draft=None;
+                        match q.draft_path.as_deref().map(questions::read_draft) {
+                            Some(Ok((draft,digest))) if Some(&digest)==q.draft_sha256.as_ref() => {
+                                attached.push_str(&format!("\nsha256: {digest}\n\n下書きの全文:\n```\n{draft}\n```"));
+                                self.shown_draft=Some((q.id,digest));
+                            }
+                            Some(Ok(_)) => attached.push_str("\n\n下書きが登録のあとに変わりました。承認できません。"),
+                            _ => attached.push_str("\n\n下書きを読めません。承認できません。"),
+                        }
+                    }
+                    if matches!(q.kind,questions::Kind::Approval|questions::Kind::Send) {
+                        let hook=self.agent_config.as_ref().and_then(agent::Config::on_approval).map_or_else(||"on_approval 無し（記録だけ）".to_owned(),|p|format!("承認すると on_approval を呼ぶ: {}",p.display()));
+                        attached.push_str(&format!("\n\n{hook}"));
+                    }
                     let bound=q.run_id.filter(|_|matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker)).map(|run|format!("\n実行 #{run} の問い。答えると、そのセッションを再開して送ります（承認ではありません）")).unwrap_or_default();
-                    let content=format!("{}{deadline}{bound}\n\n{}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
+                    let content=format!("{}{deadline}{bound}\n\n{}{attached}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
                     let width=area.width.min(70);let height=21.min(area.height-2);
                     let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
                     let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));
@@ -2113,5 +2190,151 @@ mod tests {
         ] {
             assert!(shown.contains(expected), "{expected}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_approvals_call_on_approval_with_a_one_time_token_and_check_the_draft() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "lazygtd-approval-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let workspace = root.join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let exe = root.join("claude");
+        std::fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The fake hook keeps its input, the token file's text and mode, and
+        // exits with the code in the `code` file.
+        let hook = root.join("on-approval");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\ncat > '{dir}/input.json'\ncat \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/token'\nstat -f %Lp \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/mode' 2>/dev/null || stat -c %a \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/mode'\nprintf '%s' \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/token-path'\nexit $(cat '{dir}/code')\n",
+                dir = root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(root.join("code"), "0").unwrap();
+        let config_path = root.join("agent.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({"provider":"claude","executable":exe,"workspace":workspace,
+                "on_approval":hook})
+            .to_string(),
+        )
+        .unwrap();
+        let draft = root.join("draft.md");
+        std::fs::write(&draft, "Synthetic comment body\n").unwrap();
+        let digest = questions::draft_digest(draft.to_str().unwrap()).unwrap();
+
+        let mut store = Sqlite::demo().unwrap();
+        let item = store.add_with_body("Synthetic item", "", "user").unwrap();
+        let import = |store: &mut Sqlite, kind: questions::Kind, extra: serde_json::Value| {
+            let mut q = serde_json::json!({"item_id": item.id, "kind": kind,
+                "title": "Synthetic approval", "body": "Synthetic body"});
+            for (k, v) in extra.as_object().unwrap() {
+                q[k] = v.clone();
+            }
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let approval = import(
+            &mut store,
+            questions::Kind::Approval,
+            serde_json::json!({"command": "synthetic-tool --apply fixture"}),
+        );
+        let failing = import(&mut store, questions::Kind::Approval, serde_json::json!({}));
+        let send = import(
+            &mut store,
+            questions::Kind::Send,
+            serde_json::json!({"destination": "example.invalid/pr/1", "draft_path": draft,
+                "draft_sha256": digest}),
+        );
+        let cli_only = import(&mut store, questions::Kind::Approval, serde_json::json!({}));
+        // Answering from the store (the CLI path) never calls the hook.
+        store
+            .answer(cli_only, questions::Answer::Choice(1), questions::now())
+            .unwrap();
+        assert!(!root.join("input.json").exists());
+
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_config = Some(agent::Config::load(&config_path).unwrap());
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        desk.answer(approval, questions::Answer::Choice(1));
+        let input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("input.json")).unwrap())
+                .unwrap();
+        assert_eq!(input["question"], approval);
+        assert_eq!(input["kind"], "approval");
+        assert_eq!(input["command"], "synthetic-tool --apply fixture");
+        assert_eq!(input["choice"]["id"], 1);
+        let token = std::fs::read_to_string(root.join("token")).unwrap();
+        assert_eq!(input["token"], token.as_str());
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            std::fs::read_to_string(root.join("mode")).unwrap().trim(),
+            "600"
+        );
+        assert!(
+            !std::path::Path::new(&std::fs::read_to_string(root.join("token-path")).unwrap())
+                .exists()
+        );
+        assert!(desk.status.contains("終了コード 0"), "{}", desk.status);
+
+        std::fs::write(root.join("code"), "3").unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        desk.answer(failing, questions::Answer::Choice(1));
+        assert!(
+            desk.status.contains("承認は書けていません"),
+            "{}",
+            desk.status
+        );
+        let results = desk.store.hook_results(item.id).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| (r.question, r.status))
+                .collect::<Vec<_>>(),
+            [(approval, Some(0)), (failing, Some(3))]
+        );
+
+        // A send approval needs the draft that was shown, unchanged.
+        std::fs::write(root.join("code"), "0").unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        desk.mode = Mode::Question(send);
+        let screen = view(&mut desk, 100, 44).concat();
+        assert!(screen.contains("Synthetic comment body"), "{screen}");
+        assert!(screen.contains("example.invalid/pr/1"));
+        std::fs::write(&draft, "Changed after review\n").unwrap();
+        desk.answer(send, questions::Answer::Choice(1));
+        assert!(desk.status.contains("変わりました"), "{}", desk.status);
+        assert!(
+            desk.store
+                .questions(questions::now())
+                .unwrap()
+                .iter()
+                .any(|q| q.id == send)
+        );
+        std::fs::write(&draft, "Synthetic comment body\n").unwrap();
+        desk.mode = Mode::Question(send);
+        view(&mut desk, 100, 44);
+        desk.answer(send, questions::Answer::Choice(1));
+        let input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("input.json")).unwrap())
+                .unwrap();
+        assert_eq!(input["kind"], "send");
+        assert_eq!(input["draft_sha256"], digest.as_str());
+        assert_eq!(input["destination"], "example.invalid/pr/1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -206,6 +206,9 @@ pub trait Store {
     /// Provider, workspace and confirmed native session of a finished run.
     fn run_session(&self, run: i64) -> Result<Option<(String, String, Option<String>)>>;
     fn delivery(&self, question: i64) -> Result<Option<questions::Delivery>>;
+    fn set_hook_result(&mut self, question: i64, status: Option<i64>, note: &str) -> Result<()>;
+    fn hook_results(&self, item: i64) -> Result<Vec<questions::HookResult>>;
+    fn answer_of(&self, question: i64) -> Result<Option<(Option<u8>, Option<String>)>>;
     fn deliveries(&self, item: i64) -> Result<Vec<questions::Delivery>>;
     fn ready_deliveries(&self) -> Result<Vec<i64>>;
     fn set_delivery(
@@ -578,6 +581,16 @@ impl Sqlite {
         questions::register(&self.0, new, now)
     }
 
+    /// Register a permission question that closes after `ttl` seconds.
+    pub fn import_timed_question(
+        &mut self,
+        new: &questions::ImportQuestion,
+        now: i64,
+        ttl: i64,
+    ) -> questions::Result<i64> {
+        questions::register_with_ttl(&self.0, new, now, Some(ttl))
+    }
+
     fn init(mut c: Connection, file: bool) -> Result<Self> {
         if rusqlite::version_number() < 3_051_003 {
             return Err(StoreError::Invalid("SQLite 3.51.3 or newer is required"));
@@ -600,7 +613,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=9) => {}
+            (APP_ID, 1..=10) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -631,7 +644,10 @@ impl Sqlite {
         }
         if ver < 9 {
             tx.execute_batch(questions::V9)?;
-            tx.pragma_update(None, "user_version", 9)?;
+        }
+        if ver < 10 {
+            tx.execute_batch(questions::V10)?;
+            tx.pragma_update(None, "user_version", 10)?;
         }
         tx.commit()?;
         if file {
@@ -1487,6 +1503,18 @@ impl Store for Sqlite {
         questions::delivery(&self.0, question).map_err(question_error)
     }
 
+    fn set_hook_result(&mut self, question: i64, status: Option<i64>, note: &str) -> Result<()> {
+        questions::set_hook_result(&self.0, question, status, note).map_err(question_error)
+    }
+
+    fn hook_results(&self, item: i64) -> Result<Vec<questions::HookResult>> {
+        questions::hook_results(&self.0, item).map_err(question_error)
+    }
+
+    fn answer_of(&self, question: i64) -> Result<Option<(Option<u8>, Option<String>)>> {
+        questions::answer_of(&self.0, question).map_err(question_error)
+    }
+
     fn deliveries(&self, item: i64) -> Result<Vec<questions::Delivery>> {
         questions::deliveries(&self.0, item).map_err(question_error)
     }
@@ -1584,7 +1612,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch("ALTER TABLE local_question DROP COLUMN delivery_run; ALTER TABLE local_question DROP COLUMN delivery_note; ALTER TABLE local_question DROP COLUMN delivery; ALTER TABLE local_question DROP COLUMN run_id; DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
+        old.0.execute_batch(&format!("DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1748,7 +1776,8 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "ALTER TABLE local_question DROP COLUMN delivery_run; ALTER TABLE local_question DROP COLUMN delivery_note; ALTER TABLE local_question DROP COLUMN delivery; ALTER TABLE local_question DROP COLUMN run_id;
+                "DROP TABLE local_question;
+                 {}
                  DROP TABLE agent_background;
                  ALTER TABLE item DROP COLUMN archived;
                  ALTER TABLE event RENAME TO event_v7;
@@ -1756,6 +1785,7 @@ mod tests {
                  INSERT INTO event SELECT * FROM event_v7 WHERE kind IN ('add','move','done');
                  DROP TABLE event_v7;
                  PRAGMA user_version=6;",
+                questions::SCHEMA,
                 &SCHEMA[SCHEMA.find("CREATE TABLE event").unwrap()..]
             ))
             .unwrap();

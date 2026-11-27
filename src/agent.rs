@@ -261,6 +261,7 @@ struct ConfigFile {
     max_parallel: Option<usize>,
     #[serde(default)]
     workspaces: Vec<WorkspaceFile>,
+    on_approval: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +303,8 @@ pub struct Config {
     /// Where Claude Code keeps transcripts (`projects/*/<session>.jsonl`).
     claude_home: Option<PathBuf>,
     default_workspace: PathBuf,
+    /// Called when an approval or send question is approved in the TUI.
+    on_approval: Option<PathBuf>,
     workspaces: Vec<Candidate>,
     /// Set once the configuration is resolved for an item.
     workspace_name: Option<String>,
@@ -377,7 +380,7 @@ fn local_launch_path(path: &Path) -> bool {
     true
 }
 
-fn executable_metadata(path: &Path) -> Result<Metadata> {
+pub(crate) fn executable_metadata(path: &Path) -> Result<Metadata> {
     if !local_launch_path(path) {
         return Err(
             "agent executable must be an absolute local path without display control characters"
@@ -667,6 +670,20 @@ impl Config {
                     .map(|home| PathBuf::from(home).join(".claude"))
             })
             .filter(|path| path.is_absolute());
+        let on_approval = config
+            .on_approval
+            .as_deref()
+            .map(|path| -> Result<PathBuf> {
+                if !local_launch_path(path) {
+                    return Err(
+                        "on_approval must be an absolute local path to an executable".into(),
+                    );
+                }
+                let path = path.canonicalize()?;
+                self::executable_metadata(&path)?;
+                Ok(path)
+            })
+            .transpose()?;
         let rules_file = config.rules_file.as_deref().map(rules_file).transpose()?;
         let config = Self {
             provider: config.provider,
@@ -685,6 +702,7 @@ impl Config {
             max_parallel,
             claude_home,
             default_workspace: workspace.clone(),
+            on_approval,
             workspaces,
             workspace_name: None,
             worktree: None,
@@ -879,6 +897,10 @@ impl Config {
         }
         cmd.current_dir(&self.workspace);
         cmd
+    }
+
+    pub fn on_approval(&self) -> Option<&Path> {
+        self.on_approval.as_deref()
     }
 
     pub fn background(&self) -> bool {

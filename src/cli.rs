@@ -43,6 +43,7 @@ Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add
 Writes: --by NAME records the change as agent:NAME. -- ends options.\n\
 Ask: questions [ID CHOICE] | question-import JSON | question-reply ID TEXT | question-reason ID TEXT\n\
      question-status ID | question-deliver ID CONFIG (resume the asking run with the answer)\n\
+     question-wait JSON --timeout SECONDS (permission: print allow, deny or ask; deny on timeout)\n\
 Boxes: inbox, next, projects, waiting, someday, reference (review and desk are legacy IDs)\n\
 Maintenance: update installs the latest published lazygtd release.\n\
 Options: --help, --version";
@@ -62,6 +63,7 @@ enum Action<'a> {
     Questions,
     QuestionImport(&'a str),
     QuestionStatus(i64),
+    QuestionWait(&'a str, i64),
     QuestionDeliver(i64, &'a str),
     AnswerText(i64, bool, &'a str),
     Watch(i64, i64, Vec<&'a str>),
@@ -104,13 +106,15 @@ struct Flags<'a> {
     as_role: Option<&'a str>,
     with: Option<&'a str>,
     run: Option<&'a str>,
+    timeout: Option<&'a str>,
     all: bool,
     done: bool,
     open: bool,
 }
 
-const VALUE_FLAGS: [&str; 9] = [
+const VALUE_FLAGS: [&str; 10] = [
     "--run",
+    "--timeout",
     "--by",
     "--box",
     "--assignee",
@@ -150,6 +154,7 @@ impl<'a> Flags<'a> {
                 match name {
                     "--by" => flags.by = Some(value),
                     "--run" => flags.run = Some(value),
+                    "--timeout" => flags.timeout = Some(value),
                     "--box" => flags.box_id = Some(value),
                     "--assignee" => flags.assignee = Some(value),
                     "--meta" => {
@@ -596,16 +601,29 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Action::StepOrder(id, rev, order) => print_json(&store.reorder(id, rev, &order, actor)?)?,
         Action::Watch(id, rev, urls) => print_json(&store.watch_resolve(id, rev, &urls, actor)?)?,
         Action::QuestionImport(path) => {
-            let mut bytes = Vec::new();
-            fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
-            if bytes.len() > 65_536 {
-                return Err("question JSON exceeds 64 KiB".into());
-            }
-            let question: crate::questions::ImportQuestion = serde_json::from_slice(&bytes)?;
+            let question = read_question(path)?;
             println!(
                 "{}",
                 store.import_question(&question, crate::questions::now())?
             );
+        }
+        Action::QuestionWait(path, ttl) => {
+            let question = read_question(path)?;
+            if question.kind != crate::questions::Kind::Permission {
+                return Err("question-wait is for kind permission".into());
+            }
+            let start = crate::questions::now();
+            let id = store.import_timed_question(&question, start, ttl)?;
+            let answer = loop {
+                if let Some(answer) = store.answer_of(id)? {
+                    break Some(answer);
+                }
+                if crate::questions::now() >= start + ttl {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            };
+            print_json(&wait_result(id, answer))?;
         }
         Action::AnswerText(id, reason, text) => store.answer(
             id,
@@ -687,6 +705,34 @@ pub fn run(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn read_question(path: &str) -> Result<crate::questions::ImportQuestion> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65_536 {
+        return Err("question JSON exceeds 64 KiB".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// The decision a permission hook reads. The hook decides what it means;
+/// a question that timed out is closed and returned as deny.
+fn wait_result(id: i64, answer: Option<(Option<u8>, Option<String>)>) -> serde_json::Value {
+    let (decision, reason) = match &answer {
+        None => ("deny", None),
+        Some((Some(1), _)) => ("allow", None),
+        Some((Some(3), reason)) => ("deny", reason.clone()),
+        Some((Some(4), _)) => ("ask", None),
+        Some(_) => ("deny", None),
+    };
+    serde_json::json!({
+        "id": id,
+        "decision": decision,
+        "expired": answer.is_none(),
+        "choice": answer.and_then(|(choice, _)| choice),
+        "reason": reason,
+    })
+}
+
 /// Parse a command into its action and the actor recorded for a write.
 /// Bodies from files or standard input are read here, before the database opens.
 fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
@@ -706,6 +752,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         "edit-body" | "step-add" => &body_flags,
         "reply" => &["--by", "--body-file", "--body", "--as"],
         "agent-report" => &["--by", "--body-file", "--body", "--run"],
+        "question-wait" => &["--timeout"],
         "list" => &["--json", "--box", "--assignee", "--done", "--open", "--all"],
         "show" => &["--with"],
         "retitle" | "move" | "done" | "archive" | "reopen" | "meta" | "step-attach"
@@ -788,6 +835,16 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         ["questions"] => Action::Questions,
         ["question-import", path] if !demo => Action::QuestionImport(path),
         ["question-status", id] => Action::QuestionStatus(number(id)?),
+        ["question-wait", path] if !demo => Action::QuestionWait(
+            path,
+            flags
+                .timeout
+                .ok_or("question-wait needs --timeout SECONDS")?
+                .parse()
+                .ok()
+                .filter(|t| (1..=180).contains(t))
+                .ok_or("--timeout must be 1 to 180 seconds")?,
+        ),
         ["question-deliver", id, config] if !demo => Action::QuestionDeliver(number(id)?, config),
         [key @ ("question-reply" | "question-reason"), id, value] => {
             Action::AnswerText(number(id)?, *key == "question-reason", value)
