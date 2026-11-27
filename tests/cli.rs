@@ -1683,3 +1683,140 @@ fn handback_and_artifacts_are_listed_for_an_item() {
     );
     fails(t.run(&["--demo", "assets-init", "1"]), "");
 }
+
+#[cfg(unix)]
+#[test]
+fn backup_copies_an_open_database_privately_with_optional_assets() {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let db = root.join("agent.db");
+    let lazygtd = |db: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let id = json(lazygtd(&db, &["add", "Synthetic kept"]))["id"].to_string();
+    let assets = PathBuf::from(
+        json(lazygtd(&db, &["assets-init", &id]))["path"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(assets.join("report.md"), "synthetic report").unwrap();
+    std::os::unix::fs::symlink(root.join("agent.db"), assets.join("link")).unwrap();
+    // Another connection stays open, as when the TUI is running.
+    let open = rusqlite::Connection::open(&db).unwrap();
+    let _: i64 = open
+        .query_row("SELECT count(*) FROM item", [], |r| r.get(0))
+        .unwrap();
+
+    let copy = root.join("copy.db");
+    let out = json(lazygtd(
+        &db,
+        &["backup", copy.to_str().unwrap(), "--assets"],
+    ));
+    assert_eq!(out["assets"], 1);
+    assert_eq!(
+        fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!root.join("copy.db-wal").exists());
+    let listed = json(lazygtd(&copy, &["list", "--json"]));
+    assert_eq!(listed[0]["title"], "Synthetic kept");
+    let copied = root.join("copy.db.assets").join(&id);
+    assert_eq!(
+        fs::read_to_string(copied.join("report.md")).unwrap(),
+        "synthetic report"
+    );
+    assert_eq!(
+        fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(copied.join("report.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(fs::symlink_metadata(copied.join("link")).is_err());
+
+    let plain = root.join("plain.db");
+    assert_eq!(
+        json(lazygtd(&db, &["backup", plain.to_str().unwrap()])),
+        json!({"path": plain, "assets": null})
+    );
+    assert!(!root.join("plain.db.assets").exists());
+    fails(
+        lazygtd(&db, &["backup", copy.to_str().unwrap()]),
+        "already exists",
+    );
+    fails(lazygtd(&db, &["backup", "relative.db"]), "absolute path");
+    drop(open);
+}
+
+#[cfg(unix)]
+#[test]
+fn progress_reads_the_background_session_task_list() {
+    use serde_json::json;
+    use std::fs;
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let exe = fake_background_claude(&root);
+    let db = root.join("agent.db");
+    let config = root.join("agent.json");
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config_arg = config.to_str().unwrap();
+    fs::write(
+        &config,
+        json!({"provider":"claude","executable":exe,"workspace":workspace,
+            "mode":"trusted","session_mode":"persist","background":true})
+        .to_string(),
+    )
+    .unwrap();
+    let id = json(lazygtd(&["add", "Synthetic task", "--assignee", "agent"]))["id"].to_string();
+    json(lazygtd(&["instruct", &id, "1", "synthetic directions"]));
+    let run = json(lazygtd(&["agent-run", &id, "2", config_arg, "--send"]));
+    assert_eq!(
+        run["background_session"],
+        "00000000-8270-7ced-86c1-929b50dadcb5"
+    );
+
+    let none = json(lazygtd(&["agent-progress", &id, config_arg]));
+    assert!(none["progress"].is_null());
+    assert_eq!(none["activity"], "background");
+
+    let tasks = root.join(".claude/tasks/00000000-8270-7ced-86c1-929b50dadcb5");
+    fs::create_dir_all(&tasks).unwrap();
+    for (n, status) in [(1, "completed"), (2, "in_progress"), (3, "pending")] {
+        fs::write(
+            tasks.join(format!("{n}.json")),
+            json!({"id": n.to_string(), "subject": format!("Synthetic step {n}"), "status": status,
+                "metadata": {"goal": "Synthetic goal"}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let read = json(lazygtd(&["agent-progress", &id, config_arg]));
+    assert_eq!(read["progress"]["goal"], "Synthetic goal");
+    assert_eq!(read["progress"]["steps"][1]["status"], "in_progress");
+    assert_eq!(read["progress"]["steps"].as_array().unwrap().len(), 3);
+}

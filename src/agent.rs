@@ -929,6 +929,18 @@ impl Config {
         cmd
     }
 
+    /// The task list of a run's Claude Code session, if it can be read.
+    pub fn progress(&self, run: &crate::store::AgentRun) -> Option<crate::progress::Progress> {
+        if !matches!(self.provider, Provider::Claude) {
+            return None;
+        }
+        let session = run
+            .background_session
+            .as_deref()
+            .or(run.session_id.as_deref())?;
+        crate::progress::read(self.claude_home.as_deref()?, session)
+    }
+
     /// The agent's display name: the configured `name`, else the provider.
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(self.provider.name())
@@ -1238,7 +1250,7 @@ fn launch_background(
     config: &Config,
     expected: Option<&str>,
 ) -> Result<Option<crate::store::AgentRun>> {
-    let result = (|| -> Result<String> {
+    let result = (|| -> Result<(String, Option<String>)> {
         let input = store.run_input(run)?;
         if expected.is_some_and(|approved| approved != input) {
             return Err("frozen outbound prompt differs from preview; not sent".into());
@@ -1265,6 +1277,13 @@ fn launch_background(
                 .id
                 .clone()
                 .filter(|handle| crate::background::valid_handle(handle))
+                .map(|handle| {
+                    let native = session
+                        .session_id
+                        .clone()
+                        .filter(|id| sessions::valid_id(id));
+                    (handle, native)
+                })
                 .ok_or_else(|| "background session has no usable id".into()),
             _ => Err(format!(
                 "started, but no single background session named {name} is listed; check `claude agents`"
@@ -1272,7 +1291,13 @@ fn launch_background(
             .into()),
         }
     })();
-    match result.and_then(|handle| Ok(store.bind_background(run, &handle)?)) {
+    match result.and_then(|(handle, native)| {
+        store.bind_background(run, &handle)?;
+        if let Some(native) = native {
+            store.set_background_session(run, &native)?;
+        }
+        Ok(())
+    }) {
         Ok(()) => {
             store.progress(run, "background")?;
             Ok(store.latest_run(id)?)
@@ -1347,6 +1372,16 @@ pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> 
             }
             Some("blocked") => store.progress(run.run_id, "blocked")?,
             _ => store.progress(run.run_id, "background")?,
+        }
+        if let Some(native) = session
+            .session_id
+            .as_deref()
+            .filter(|id| sessions::valid_id(id))
+            && store
+                .latest_run(run.item_id)?
+                .is_some_and(|r| r.id == run.run_id && r.state == "running")
+        {
+            store.set_background_session(run.run_id, native)?;
         }
     }
     Ok(ended)

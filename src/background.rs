@@ -15,6 +15,21 @@ CREATE TABLE agent_background (
 ) STRICT;
 ";
 
+/// v12: the session UUID seen in the CLI's list while the run is running,
+/// so its task list can be read before the run ends.
+pub const V12: &str = "ALTER TABLE agent_background ADD COLUMN session TEXT;";
+
+pub fn set_session(c: &Connection, run: i64, session: &str) -> Result<()> {
+    if !crate::sessions::valid_id(session) {
+        return Err(StoreError::Invalid("invalid native session"));
+    }
+    c.execute(
+        "UPDATE agent_background SET session=? WHERE run_id=?",
+        params![session, run],
+    )?;
+    Ok(())
+}
+
 /// A background run as lazygtd recorded it. `handle` is the id the CLI's
 /// `attach`, `logs` and `rm` commands take; it is unset until the session
 /// appears in the CLI's list.

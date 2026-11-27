@@ -42,8 +42,10 @@ and ordinary data commands run without an update check.
   `~/Library/Application Support/lazygtd/work.sqlite3`.
 - Choose a separate database with `--db PATH` before the command. Put it on
   a local filesystem, not a shared/network drive or synchronized folder.
-  For a file backup, close all lazygtd processes first. SQLite may create
-  adjacent `-wal` and `-shm` files while a process is running. On Unix new
+  For a file backup, close all lazygtd processes first, or run
+  `lazygtd backup /absolute/new.sqlite3 [--assets]`, which takes an SQLite online
+  backup while the app stays open (owner-only on Unix; the target must not exist).
+  SQLite may create adjacent `-wal` and `-shm` files while a process is running. On Unix new
   databases are owner-only; for older profiles close the app and run
   `chmod go-rwx` on the DB and any journal files before reopening. On Windows
   use the default protected local profile, or a private user-owned directory.
@@ -140,7 +142,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v10 databases use the same v11
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v11 databases use the same v12
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes
