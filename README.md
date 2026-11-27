@@ -140,7 +140,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v9 databases use the same v10
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v10 databases use the same v11
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes
@@ -171,6 +171,7 @@ Optional integrations:
 - [Background and parallel runs](docs/background-runs.md) (trusted Claude Code only).
 - [Choose a workspace per item](docs/workspaces.md), optionally in a git worktree.
 - [Answer approvals, send confirmations and permission prompts in the TUI](docs/approval-hook.md), handed to your own hooks.
+- [A dispatcher item](docs/dispatcher.md) that hears about new inbox items and sorts them with the CLI.
 - [Live, narrowly scoped Codex and Claude review](docs/approvals.md) (read-only mode only).
 
 General command approvals from lazygtd itself, always-on automation, and

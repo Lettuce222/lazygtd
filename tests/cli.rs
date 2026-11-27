@@ -1456,3 +1456,116 @@ fn send_and_approval_questions_carry_a_checked_draft_and_command() {
         .success()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn the_dispatcher_item_alone_hears_about_new_inbox_items_and_keeps_its_session() {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let session = "01892af6-8270-7ced-86c1-929b50dadcb5";
+    let exe = root.join("claude");
+    fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\ncat > '{dir}/prompt'\n: > '{dir}/args'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{dir}/args'; done\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session}\"}}' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"sorted\",\"session_id\":\"{session}\"}}'\n",
+            dir = root.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = root.join("agent.db");
+    let config = root.join("agent.json");
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config_arg = config.to_str().unwrap();
+    let add = |title: &str, extra: &[&str]| {
+        json(lazygtd(&[&["add", title], extra].concat()))["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let dispatcher = add("Synthetic dispatcher", &["--box", "reference"]);
+    let base = json!({"provider":"claude","executable":exe,"workspace":workspace,
+        "mode":"trusted","session_mode":"persist","dispatcher_item":dispatcher});
+    fs::write(&config, base.to_string()).unwrap();
+    let first = add("Synthetic inbox one", &[]);
+    let second = add("Synthetic inbox two", &[]);
+    let elsewhere = add("Synthetic next", &["--box", "next"]);
+
+    let queued = json(lazygtd(&["dispatch-queue", config_arg]));
+    assert_eq!(queued["items"], json!([first, second]));
+    let prompt = queued["prompt"].as_str().unwrap();
+    assert!(prompt.contains("新しい inbox の項目:"), "{prompt}");
+    assert!(prompt.contains(&format!("#{first} Synthetic inbox one")));
+    assert!(!prompt.contains("Synthetic next"));
+    assert_eq!(
+        json(lazygtd(&["dispatch-queue", config_arg]))["items"],
+        json!([])
+    );
+    for id in [first, second, elsewhere] {
+        assert_eq!(json(lazygtd(&["conversation", &id.to_string()])), json!([]));
+    }
+    assert_eq!(
+        t.events(dispatcher).last().unwrap(),
+        &(2, "message".into(), "system:dispatch".into())
+    );
+
+    let rev = queued["revision"].to_string();
+    let d = dispatcher.to_string();
+    json(lazygtd(&["agent-run", &d, &rev, config_arg, "--send"]));
+    assert!(
+        !fs::read_to_string(root.join("args"))
+            .unwrap()
+            .contains("--resume")
+    );
+    assert!(
+        fs::read_to_string(root.join("prompt"))
+            .unwrap()
+            .contains("Synthetic inbox two")
+    );
+
+    // The next announcement resumes the dispatcher's own session.
+    let third = add("Synthetic inbox three", &[]);
+    let queued = json(lazygtd(&["dispatch-queue", config_arg]));
+    assert_eq!(queued["items"], json!([third]));
+    let preview = json(lazygtd(&["agent-preview", &d, config_arg]));
+    assert_eq!(preview["resume_session"], session);
+    json(lazygtd(&[
+        "agent-run",
+        &d,
+        &queued["revision"].to_string(),
+        config_arg,
+        "--send",
+    ]));
+    let args = fs::read_to_string(root.join("args")).unwrap();
+    assert!(args.contains(&format!("--resume\n{session}\n")), "{args}");
+
+    let rejected = |value: Value, message: &str| {
+        fs::write(&config, value.to_string()).unwrap();
+        fails(lazygtd(&["dispatch-queue", config_arg]), message);
+    };
+    let mut readonly = base.clone();
+    readonly["mode"] = json!("readonly");
+    rejected(
+        readonly,
+        "dispatcher_item requires mode: trusted and session_mode: persist",
+    );
+    let mut auto = base.clone();
+    auto.as_object_mut().unwrap().remove("dispatcher_item");
+    auto["dispatcher_auto"] = json!(true);
+    rejected(auto, "dispatcher_auto requires dispatcher_item");
+    let item = json(lazygtd(&["show", &d]));
+    json(lazygtd(&["archive", &d, &item["revision"].to_string()]));
+    rejected(base, "dispatcher item is closed");
+}

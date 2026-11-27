@@ -5,6 +5,7 @@ mod background;
 mod claude_review;
 mod cli;
 mod db_file;
+mod dispatcher;
 mod local_files;
 mod planning;
 mod pr_watch;
@@ -135,6 +136,7 @@ struct Desk {
     last_poll: Option<Instant>,
     /// The send question whose draft is on screen, with that draft's sha256.
     shown_draft: Option<(i64, String)>,
+    last_dispatch: Option<Instant>,
     can_confirm: bool,
     edit_request: Option<Item>,
     question_scroll: u16,
@@ -175,6 +177,7 @@ impl Desk {
             polling: None,
             last_poll: None,
             shown_draft: None,
+            last_dispatch: None,
             can_confirm: false,
             edit_request: None,
             question_scroll: 0,
@@ -968,7 +971,7 @@ impl Desk {
             .store
             .show(id)
             .map_err(|e| e.to_string())
-            .and_then(|item| config.for_item(&item).map_err(|e| e.to_string()))
+            .and_then(|item| agent::resolve(&*self.store, &item, config).map_err(|e| e.to_string()))
         {
             Ok(config) => config,
             Err(e) => {
@@ -1120,6 +1123,7 @@ impl Desk {
             }
         }
         self.poll_background(now);
+        self.check_dispatch(now);
         if let Ok(q) = self.store.questions(questions::now()) {
             self.questions = q;
         }
@@ -1151,6 +1155,66 @@ impl Desk {
                 }
                 Err(e) => self.status = e,
             }
+        }
+    }
+
+    /// Every few seconds, tell the dispatcher item about new inbox items.
+    /// The message goes only to that item, and is shown on the usual
+    /// confirmation screen unless `dispatcher_auto` is set.
+    fn check_dispatch(&mut self, now: Instant) {
+        let Some(dispatcher) = self
+            .agent_config
+            .as_ref()
+            .and_then(agent::Config::dispatcher_item)
+        else {
+            return;
+        };
+        if self.demo
+            || self.outgoing.is_some()
+            || self.mode != Mode::Desk
+            || self
+                .last_dispatch
+                .is_some_and(|last| now.duration_since(last) < BACKGROUND_POLL)
+        {
+            return;
+        }
+        self.last_dispatch = Some(now);
+        let (item, ids) = match self.store.queue_dispatch(dispatcher) {
+            Ok(Some(queued)) => queued,
+            Ok(None) => return,
+            Err(e) => {
+                self.status = format!("振り分け係: {e}");
+                return;
+            }
+        };
+        let _ = self.reload();
+        if item.agent_active {
+            self.status = format!(
+                "振り分け係 #{dispatcher} が動いているため、新しい inbox の {} 件は次の実行で知らせます",
+                ids.len()
+            );
+            return;
+        }
+        let prompt = match self.store.agent_prompt(dispatcher) {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                self.status = format!("振り分け係: {e}");
+                return;
+            }
+        };
+        if self
+            .agent_config
+            .as_ref()
+            .is_some_and(agent::Config::dispatcher_auto)
+        {
+            self.launch(item.id, item.revision, prompt);
+        } else {
+            self.status = format!(
+                "新しい inbox の {} 件を振り分け係 #{dispatcher} に知らせますか",
+                ids.len()
+            );
+            self.can_confirm = false;
+            self.mode = Mode::SendConfirm(item, prompt);
         }
     }
 
@@ -1605,7 +1669,7 @@ n / Esc: 拒否　c: 実行を中断")
             }
             Mode::SendConfirm(item,prompt)=>{
                 // Show the workspace this item will use, not the default one.
-                let resolved = match self.agent_config.as_ref().map(|c| c.for_item(item)).transpose() {
+                let resolved = match self.agent_config.as_ref().map(|c| agent::resolve(&*self.store, item, c)).transpose() {
                     Ok(config) => config,
                     Err(e) => {
                         self.can_confirm = false;
@@ -2335,6 +2399,67 @@ mod tests {
         assert_eq!(input["kind"], "send");
         assert_eq!(input["draft_sha256"], digest.as_str());
         assert_eq!(input["destination"], "example.invalid/pr/1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_inbox_items_open_the_confirmation_for_the_dispatcher_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "lazygtd-dispatcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let workspace = root.join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let exe = root.join("claude");
+        std::fs::write(&exe, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = Sqlite::demo().unwrap();
+        let dispatcher = store
+            .add_with_body("Synthetic dispatcher", "", "user")
+            .unwrap();
+        let dispatcher = store
+            .move_to(dispatcher.id, dispatcher.revision, "reference", "user")
+            .unwrap();
+        let inbox = store
+            .add_with_body("Synthetic new item", "", "user")
+            .unwrap();
+        let config_path = root.join("agent.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({"provider":"claude","executable":exe,"workspace":workspace,
+                "mode":"trusted","session_mode":"persist","dispatcher_item":dispatcher.id})
+            .to_string(),
+        )
+        .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_config = Some(agent::Config::load(&config_path).unwrap());
+        desk.tick(Instant::now());
+        let Mode::SendConfirm(item, prompt) = &desk.mode else {
+            panic!("no confirmation: {}", desk.status);
+        };
+        assert_eq!(item.id, dispatcher.id);
+        assert!(prompt.contains(&format!("#{} Synthetic new item", inbox.id)));
+        // The usual confirmation screen; this long fixture path keeps the
+        // full text from fitting, so it also refuses to send from here.
+        let screen = view(&mut desk, 160, 80).concat().replace(' ', "");
+        assert!(screen.contains("外部送信の確認"), "{screen}");
+        assert!(screen.contains("claude(trusted)"), "{screen}");
+        assert!(!desk.can_confirm);
+        assert!(desk.store.conversation(inbox.id).unwrap().is_empty());
+        // Leaving the screen keeps the message unsent and does not ask again.
+        desk.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        desk.last_dispatch = None;
+        desk.tick(Instant::now());
+        assert!(desk.mode == Mode::Desk);
+        assert!(desk.store.show(dispatcher.id).unwrap().pending_message);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -33,6 +33,7 @@ Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation I
        assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
        agent-preview ID CONFIG | agent-run ID REV CONFIG --send\n\
        agent-cleanup ID RUN CONFIG (remove a finished background session)\n\
+       dispatch-queue CONFIG (tell dispatcher_item about new inbox items; send with agent-run)\n\
        --demo agent-simulate ID REV\n\
 Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY]\n\
       step-attach PROJECT REV ITEM ITEM_REV | step-detach PROJECT REV ITEM ITEM_REV\n\
@@ -86,6 +87,7 @@ enum Action<'a> {
     Instruct(i64, i64, &'a str),
     AgentStatus(i64, Option<&'a str>),
     AgentCleanup(i64, i64, &'a str),
+    DispatchQueue(&'a str),
     AgentPreview(i64, &'a str),
     AgentRun(i64, i64, &'a str),
     Simulate(i64, i64),
@@ -671,6 +673,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             }
             print_json(&store.latest_run(id)?)?;
         }
+        Action::DispatchQueue(path) => print_json(&crate::agent::dispatch_queue(
+            &mut store,
+            &crate::agent::Config::load(std::path::Path::new(path))?,
+        )?)?,
         Action::AgentCleanup(id, run, path) => crate::agent::cleanup(
             &mut store,
             id,
@@ -877,6 +883,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         }
         ["agent-status", id] => Action::AgentStatus(number(id)?, None),
         ["agent-status", id, config] if !demo => Action::AgentStatus(number(id)?, Some(config)),
+        ["dispatch-queue", config] if !demo => Action::DispatchQueue(config),
         ["agent-cleanup", id, run, config] if !demo => {
             Action::AgentCleanup(number(id)?, number(run)?, config)
         }
