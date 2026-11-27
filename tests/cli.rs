@@ -1569,3 +1569,117 @@ fn the_dispatcher_item_alone_hears_about_new_inbox_items_and_keeps_its_session()
     json(lazygtd(&["archive", &d, &item["revision"].to_string()]));
     rejected(base, "dispatcher item is closed");
 }
+
+#[cfg(unix)]
+#[test]
+fn handback_and_artifacts_are_listed_for_an_item() {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let exe = fake_background_claude(&root);
+    let db = root.join("agent.db");
+    let config = root.join("agent.json");
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        &config,
+        json!({"provider":"claude","executable":exe,"workspace":workspace,
+            "mode":"trusted","session_mode":"persist","background":true,"name":"synthetic-agent"})
+        .to_string(),
+    )
+    .unwrap();
+    let item = json(lazygtd(&[
+        "add",
+        "Synthetic task",
+        "--assignee",
+        "agent",
+        "--meta",
+        "source=https://example.invalid/issue/1",
+    ]));
+    let id = item["id"].to_string();
+    assert_eq!(
+        item["planning"]["source"],
+        "https://example.invalid/issue/1"
+    );
+    json(lazygtd(&["instruct", &id, "1", "synthetic directions"]));
+    json(lazygtd(&[
+        "agent-run",
+        &id,
+        "2",
+        config.to_str().unwrap(),
+        "--send",
+    ]));
+
+    // A running agent may hand an action back, but not change other fields.
+    let rev = json(lazygtd(&["show", &id]))["revision"].to_string();
+    fails(
+        lazygtd(&["meta", &id, &rev, "due", "2026-12-01"]),
+        "running",
+    );
+    let handed = json(lazygtd(&[
+        "handback",
+        &id,
+        &rev,
+        "Review the synthetic draft",
+        "--by",
+        "worker-1",
+    ]));
+    assert_eq!(
+        handed["planning"]["your_turn"],
+        "Review the synthetic draft"
+    );
+    assert_eq!(
+        t.events(id.parse().unwrap()).last().unwrap().2,
+        "agent:worker-1"
+    );
+    fails(
+        lazygtd(&["handback", &id, &handed["revision"].to_string(), " "]),
+        "handback-done",
+    );
+    let cleared = json(lazygtd(&[
+        "handback-done",
+        &id,
+        &handed["revision"].to_string(),
+    ]));
+    assert!(cleared["planning"]["your_turn"].is_null());
+    assert_eq!(t.events(id.parse().unwrap()).last().unwrap().2, "user");
+
+    fails(lazygtd(&["assets", &id]), "");
+    let created = json(lazygtd(&["assets-init", &id]));
+    let dir = PathBuf::from(created["path"].as_str().unwrap());
+    assert_eq!(dir, root.join("agent.db.assets").join(&id));
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(created["files"], json!([]));
+    for name in ["notes.txt", "report.md", "a.txt", ".hidden"] {
+        fs::write(dir.join(name), "synthetic").unwrap();
+    }
+    fs::create_dir(dir.join("images")).unwrap();
+    std::os::unix::fs::symlink(root.join("agent.json"), dir.join("link.json")).unwrap();
+    let listed = json(lazygtd(&["assets", &id]));
+    assert_eq!(
+        listed["files"],
+        json!(["report.md", "a.txt", "images/", "notes.txt"])
+    );
+    assert_eq!(
+        json(lazygtd(&["assets-init", &id]))["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    fails(t.run(&["--demo", "assets-init", "1"]), "");
+}

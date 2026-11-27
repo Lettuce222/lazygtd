@@ -29,6 +29,7 @@ Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE].
           list [--json] [--box BOX] [--assignee me|agent] [--done | --open] [--all]\n\
           show ID [--with conversation,steps]\n\
 Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation ID\n\
+       handback ID REV (TEXT | -) (\"your turn\": hand an action to the user) | handback-done ID REV\n\
        agent-report ID --run RUN (TEXT | -) (a running agent's report)\n\
        assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
        agent-preview ID CONFIG | agent-run ID REV CONFIG --send\n\
@@ -39,8 +40,9 @@ Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY
       step-attach PROJECT REV ITEM ITEM_REV | step-detach PROJECT REV ITEM ITEM_REV\n\
       step-order PROJECT REV ITEM... | watch-resolve ID REV CLOSED_URL...
 \
-      Fields: due follow_up who then watch outcome short links since source workspace\n\
-Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply, agent-report.\n\
+      Fields: due follow_up who then watch outcome short links since source workspace your_turn\n\
+Files: assets ID (list <DB>.assets/ID/) | assets-init ID (create it)\n\
+Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply, agent-report, handback.\n\
 Writes: --by NAME records the change as agent:NAME. -- ends options.\n\
 Ask: questions [ID CHOICE] | question-import JSON | question-reply ID TEXT | question-reason ID TEXT\n\
      question-status ID | question-deliver ID CONFIG (resume the asking run with the answer)\n\
@@ -81,6 +83,8 @@ enum Action<'a> {
     Reopen(i64, i64),
     Message(i64, i64, &'a str),
     Reply(i64, i64, String),
+    Handback(i64, i64, String),
+    Assets(i64, bool),
     Report(i64, i64, String),
     Conversation(i64),
     Assign(i64, i64, &'a str),
@@ -656,6 +660,25 @@ pub fn run(args: &[OsString]) -> Result<()> {
         )?,
         Action::Message(id, rev, body) => print_json(&store.send_message(id, rev, body, actor)?)?,
         Action::Reply(id, rev, body) => print_json(&store.reply(id, rev, &body, actor)?)?,
+        Action::Handback(id, rev, text) => {
+            print_json(&store.change_meta(id, rev, PlanField::YourTurn, &text, actor)?)?
+        }
+        Action::Assets(id, create) => {
+            store.show(id)?;
+            let path = profile_path
+                .as_deref()
+                .ok_or("artifacts need a database file")?;
+            let dir = if create {
+                crate::local_files::init_artifact_dir(path, id)?
+            } else {
+                crate::local_files::artifact_dir(path, id)?
+            };
+            print_json(&serde_json::json!({
+                "id": id,
+                "path": dir,
+                "files": crate::local_files::artifact_files(path, id)?,
+            }))?;
+        }
         Action::Report(id, run, body) => print_json(&store.report(id, run, &body, actor)?)?,
         Action::Conversation(id) => {
             store.show(id)?;
@@ -758,6 +781,8 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         "edit-body" | "step-add" => &body_flags,
         "reply" => &["--by", "--body-file", "--body", "--as"],
         "agent-report" => &["--by", "--body-file", "--body", "--run"],
+        "handback" => &body_flags,
+        "handback-done" => &write,
         "question-wait" => &["--timeout"],
         "list" => &["--json", "--box", "--assignee", "--done", "--open", "--all"],
         "show" => &["--with"],
@@ -769,7 +794,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
     flags.allow(command, allowed)?;
     let actor = flags.actor(match command {
         "watch-resolve" => "system:watch",
-        "reply" | "agent-report" => "agent",
+        "reply" | "agent-report" | "handback" => "agent",
         _ => "user",
     })?;
     let action = match positional.as_slice() {
@@ -876,6 +901,20 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
                 .body(rest.first().copied(), true)?
                 .ok_or("agent-report needs TEXT, - or --body-file")?,
         ),
+        ["handback", id, rev, rest @ ..] if rest.len() <= 1 => {
+            let text = flags
+                .body(rest.first().copied(), true)?
+                .ok_or("handback needs TEXT, - or --body-file")?;
+            if text.trim().is_empty() {
+                return Err(
+                    "handback needs a non-empty action; use handback-done to clear it".into(),
+                );
+            }
+            Action::Handback(number(id)?, number(rev)?, text)
+        }
+        ["handback-done", id, rev] => Action::Handback(number(id)?, number(rev)?, String::new()),
+        ["assets", id] => Action::Assets(number(id)?, false),
+        ["assets-init", id] if !demo => Action::Assets(number(id)?, true),
         ["conversation", id] => Action::Conversation(number(id)?),
         ["assign", id, rev, who] => Action::Assign(number(id)?, number(rev)?, who),
         ["instruct", id, rev, instructions] => {

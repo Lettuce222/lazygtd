@@ -265,6 +265,8 @@ struct ConfigFile {
     dispatcher_item: Option<i64>,
     #[serde(default)]
     dispatcher_auto: bool,
+    /// A display name for the agent in item details.
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +314,7 @@ pub struct Config {
     /// sends without the confirmation screen.
     dispatcher_item: Option<i64>,
     dispatcher_auto: bool,
+    name: Option<String>,
     workspaces: Vec<Candidate>,
     /// Set once the configuration is resolved for an item.
     workspace_name: Option<String>,
@@ -703,6 +706,11 @@ impl Config {
         } else if config.dispatcher_auto {
             return Err("dispatcher_auto requires dispatcher_item".into());
         }
+        if config.name.as_deref().is_some_and(|name| {
+            name.trim().is_empty() || name.len() > 80 || name.chars().any(char::is_control)
+        }) {
+            return Err("name must be 1-80 characters without control characters".into());
+        }
         let rules_file = config.rules_file.as_deref().map(rules_file).transpose()?;
         let config = Self {
             provider: config.provider,
@@ -724,6 +732,7 @@ impl Config {
             on_approval,
             dispatcher_item: config.dispatcher_item,
             dispatcher_auto: config.dispatcher_auto,
+            name: config.name,
             workspaces,
             workspace_name: None,
             worktree: None,
@@ -918,6 +927,11 @@ impl Config {
         }
         cmd.current_dir(&self.workspace);
         cmd
+    }
+
+    /// The agent's display name: the configured `name`, else the provider.
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.provider.name())
     }
 
     pub fn dispatcher_item(&self) -> Option<i64> {
