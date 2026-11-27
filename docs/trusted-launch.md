@@ -34,6 +34,7 @@ lazygtd のエージェントの起動は 2 つに分かれる。
 - `permission_mode`（trusted だけ）: Claude Code では `--permission-mode` に渡す。`default`（既定）、`acceptEdits`、`plan`、`auto`、`dontAsk` から選ぶ。Codex では `--sandbox` に渡し、`read-only` か `workspace-write` から選ぶ。書かなければ Codex の設定のまま。権限の確認をまるごと飛ばすモード（`bypassPermissions`、`danger-full-access`）は選べない。
 - `rules_file`（trusted、Claude Code だけ）: エージェントに守らせる決まりのファイル。`--append-system-prompt-file` で渡す。絶対パスの普通のファイルで、持ち主が自分であり、グループやほかの人が書けないこと（`chmod go-w`）を、読み込むときと起動の直前に確かめる。Codex の決まりは `AGENTS.md` か Codex の設定に書く。
 - `inherit_env`（trusted だけ）: `true` なら、起動した端末の環境変数をすべて引き継ぐ。hooks が `PATH` やツールの設定を要るときに使う。保存型のセッションでは、API キーの変数だけは今までどおり渡さない。
+- `background`・`max_parallel`（trusted、Claude Code だけ）: [バックグラウンドで並べて動かす](background-runs.md)。
 - `allow_file_reads` は読むだけの起動のための設定で、trusted では使えない。
 - 信頼する起動は、[対話確認つきのレビュー](approvals.md)には使えない。
 

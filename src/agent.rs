@@ -106,14 +106,25 @@ impl Provider {
                 "--disallowedTools",
                 "mcp__*",
             ]),
-            (Self::Claude, true) => cmd.args([
-                "-p",
-                "--verbose",
-                "--output-format",
-                "stream-json",
-                "--permission-mode",
-                launch.permission_mode.unwrap_or("default"),
-            ]),
+            (Self::Claude, true) => match launch.background {
+                // The session keeps running after the command returns; the
+                // result is read from the CLI's session list and transcript.
+                Some(name) => cmd.args([
+                    "--bg",
+                    "--name",
+                    name,
+                    "--permission-mode",
+                    launch.permission_mode.unwrap_or("default"),
+                ]),
+                None => cmd.args([
+                    "-p",
+                    "--verbose",
+                    "--output-format",
+                    "stream-json",
+                    "--permission-mode",
+                    launch.permission_mode.unwrap_or("default"),
+                ]),
+            },
         };
         if matches!(self, Self::Codex) && !trusted && !launch.allow_file_reads {
             cmd.args([
@@ -218,6 +229,8 @@ struct Launch<'a> {
     workspace: &'a Path,
     session_mode: SessionMode,
     resume: Option<&'a str>,
+    /// Session name for a background launch (Claude Code `--bg`).
+    background: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +251,9 @@ struct ConfigFile {
     #[serde(default)]
     session_mode: SessionMode,
     resume_session: Option<String>,
+    #[serde(default)]
+    background: bool,
+    max_parallel: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -254,7 +270,14 @@ pub struct Config {
     inherit_env: bool,
     session_mode: SessionMode,
     resume_session: Option<String>,
+    background: bool,
+    max_parallel: usize,
+    /// Where Claude Code keeps transcripts (`projects/*/<session>.jsonl`).
+    claude_home: Option<PathBuf>,
 }
+
+/// Upper bound for `max_parallel`.
+const MAX_PARALLEL: usize = 16;
 
 const SESSION_WARNING: &str = "保存型: CLIの既定プロフィールに履歴を保存します。再開時は、今回の入力以外に以前の会話やツール出力も送信対象になり得ます。";
 pub const TRUST_WARNING: &str = "実験機能: 公式CLIと信頼できる環境のみ。CLIや管理設定はプレビューにない情報を読み取り、送信できる場合があります。";
@@ -440,8 +463,16 @@ impl Config {
             (Provider::Codex, Some(mode)) => format!("--sandbox {mode}"),
             (Provider::Codex, None) => "CLIの設定のまま".into(),
         };
+        let background = if self.background {
+            format!(
+                "\nバックグラウンド: 有効（同時に {} 件まで。終わりは `claude agents` の一覧で見つける）",
+                self.max_parallel
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "{TRUSTED_WARNING}\n読む設定: {}\n権限: {permission}\n決まりのファイル: {}\n環境変数: {}",
+            "{TRUSTED_WARNING}\n読む設定: {}\n権限: {permission}\n決まりのファイル: {}\n環境変数: {}{background}",
             self.provider.settings_read(),
             self.rules_file
                 .as_ref()
@@ -538,6 +569,34 @@ impl Config {
                 }
             }
         }
+        if config.background {
+            if !matches!(config.provider, Provider::Claude) || config.mode != LaunchMode::Trusted {
+                return Err("background requires provider: claude and mode: trusted".into());
+            }
+            if config.session_mode != SessionMode::Persist {
+                return Err(
+                    "background sessions are saved by the CLI; set session_mode: persist".into(),
+                );
+            }
+        }
+        let max_parallel = match config.max_parallel {
+            None => 1,
+            Some(_) if !config.background => {
+                return Err("max_parallel requires background: true".into());
+            }
+            Some(n) if (1..=MAX_PARALLEL).contains(&n) => n,
+            Some(_) => return Err(format!("max_parallel must be 1 to {MAX_PARALLEL}").into()),
+        };
+        let claude_home = config
+            .inherit_env
+            .then(|| env::var_os("CLAUDE_CONFIG_DIR"))
+            .flatten()
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .map(|home| PathBuf::from(home).join(".claude"))
+            })
+            .filter(|path| path.is_absolute());
         let rules_file = config.rules_file.as_deref().map(rules_file).transpose()?;
         let config = Self {
             provider: config.provider,
@@ -552,6 +611,9 @@ impl Config {
             inherit_env: config.inherit_env,
             session_mode: config.session_mode,
             resume_session: config.resume_session,
+            background: config.background,
+            max_parallel,
+            claude_home,
         };
         config.session_request()?;
         config.verify_launch_paths()?;
@@ -656,7 +718,29 @@ impl Config {
 
     fn command(&self) -> Result<Command> {
         self.verify_launch_paths()?;
-        let mut cmd = self.provider.command(&self.executable, &self.launch());
+        let cmd = self.provider.command(&self.executable, &self.launch(None));
+        Ok(self.environment(cmd))
+    }
+
+    /// The official CLI with the same environment and directory as a launch,
+    /// for its own management commands (`agents`, `rm`).
+    fn cli(&self, args: &[&str]) -> Result<Command> {
+        self.verify_launch_paths()?;
+        let mut cmd = Command::new(&self.executable);
+        cmd.args(args);
+        Ok(self.environment(cmd))
+    }
+
+    fn background_command(&self, name: &str, prompt: &str) -> Result<Command> {
+        self.verify_launch_paths()?;
+        let mut cmd = self
+            .provider
+            .command(&self.executable, &self.launch(Some(name)));
+        cmd.arg("--").arg(prompt);
+        Ok(self.environment(cmd))
+    }
+
+    fn environment(&self, mut cmd: Command) -> Command {
         // A persisted conversation uses the native CLI’s existing profile,
         // not a possibly unrelated API key inherited from the calling shell.
         // No custom profile directory is inherited unless the user asked a
@@ -674,10 +758,14 @@ impl Config {
             }));
         }
         cmd.current_dir(&self.workspace);
-        Ok(cmd)
+        cmd
     }
 
-    fn launch(&self) -> Launch<'_> {
+    pub fn background(&self) -> bool {
+        self.background
+    }
+
+    fn launch<'a>(&'a self, background: Option<&'a str>) -> Launch<'a> {
         Launch {
             mode: self.mode,
             model: self.model.as_deref(),
@@ -687,6 +775,7 @@ impl Config {
             workspace: &self.workspace,
             session_mode: self.session_mode,
             resume: self.resume_session.as_deref(),
+            background,
         }
     }
 }
@@ -711,6 +800,7 @@ pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
             })),
             "rules_file": config.rules_file, "inherit_env": config.inherit_env,
             "session_mode": config.session_mode, "resume_session": config.resume_session,
+            "background": config.background, "max_parallel": config.background.then_some(config.max_parallel),
             "history_warning": config.history_warning()
         }))?
     );
@@ -750,6 +840,9 @@ pub fn run_verified(
     if let Some(scope) = scope {
         store.check_session(id, config.provider.name(), scope)?;
     }
+    if config.background {
+        return launch_background(store, id, rev, config, expected, scope);
+    }
     let mut cmd = config.command()?;
     let run = store.start_run_scoped(id, rev, config.provider.name(), scope)?;
     let result = (|| {
@@ -783,6 +876,237 @@ pub fn run_verified(
         }
     }
     Ok(store.latest_run(id)?)
+}
+
+/// How long the CLI's own launch, list and remove commands may take.
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+/// Prompts are passed on the command line for a background launch.
+const BACKGROUND_PROMPT_LIMIT: usize = 100_000;
+
+fn launch_background(
+    store: &mut dyn Store,
+    id: i64,
+    rev: i64,
+    config: &Config,
+    expected: Option<&str>,
+    scope: Option<sessions::Request<'_>>,
+) -> Result<Option<crate::store::AgentRun>> {
+    let (run, name) =
+        store.start_background_run(id, rev, config.provider.name(), scope, config.max_parallel)?;
+    let result = (|| -> Result<String> {
+        let input = store.run_input(run)?;
+        if expected.is_some_and(|approved| approved != input) {
+            return Err("frozen outbound prompt differs from preview; not sent".into());
+        }
+        if input.len() > BACKGROUND_PROMPT_LIMIT {
+            return Err("prompt is too long for a background launch".into());
+        }
+        let (status, _) = run_cli(&mut config.background_command(&name, &input)?)?;
+        if !status.success() {
+            return Err(format!(
+                "{} --bg did not start a session ({status}); check CLI login and workspace trust",
+                config.provider.name()
+            )
+            .into());
+        }
+        let listed = list_sessions(config)?;
+        let mut matches = listed.iter().filter(|s| {
+            s.kind.as_deref() == Some("background") && s.name.as_deref() == Some(&name)
+        });
+        match (matches.next(), matches.next()) {
+            (Some(session), None) => session
+                .id
+                .clone()
+                .filter(|handle| crate::background::valid_handle(handle))
+                .ok_or_else(|| "background session has no usable id".into()),
+            _ => Err(format!(
+                "started, but no single background session named {name} is listed; check `claude agents`"
+            )
+            .into()),
+        }
+    })();
+    match result.and_then(|handle| Ok(store.bind_background(run, &handle)?)) {
+        Ok(()) => {
+            store.progress(run, "background")?;
+            Ok(store.latest_run(id)?)
+        }
+        Err(error) => {
+            store.finish_run(run, "failed", &error.to_string())?;
+            Err(error)
+        }
+    }
+}
+
+/// One row of `claude agents --json --all`. Unknown fields are ignored.
+#[derive(Deserialize)]
+struct Listed {
+    id: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    name: Option<String>,
+    kind: Option<String>,
+    state: Option<String>,
+}
+
+fn list_sessions(config: &Config) -> Result<Vec<Listed>> {
+    let (status, stdout) = run_cli(&mut config.cli(&["agents", "--json", "--all"])?)?;
+    if !status.success() {
+        return Err(format!("could not list background sessions ({status})").into());
+    }
+    Ok(serde_json::from_slice(&stdout)?)
+}
+
+/// Look up every running background run in the CLI's session list. A
+/// stopped session ends its run with the last reply from its transcript.
+/// Returns how many runs ended.
+pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> {
+    let runs = store.background_runs()?;
+    if runs.is_empty() || !config.background {
+        return Ok(0);
+    }
+    let listed = list_sessions(config)?;
+    let mut ended = 0;
+    for run in runs {
+        let Some(handle) = &run.handle else {
+            continue;
+        };
+        let session = listed
+            .iter()
+            .find(|s| s.id.as_deref() == Some(handle) && s.kind.as_deref() == Some("background"));
+        let Some(session) = session else {
+            store.finish_run(
+                run.run_id,
+                "failed",
+                "バックグラウンドのセッションが一覧にありません（外で削除された可能性があります）",
+            )?;
+            ended += 1;
+            continue;
+        };
+        match session.state.as_deref() {
+            Some("done" | "stopped") => {
+                let native = session
+                    .session_id
+                    .as_deref()
+                    .filter(|id| sessions::valid_id(id));
+                let report = native
+                    .and_then(|id| config.claude_home.as_deref().and_then(|home| last_reply(home, id)))
+                    .unwrap_or_else(|| {
+                        format!("セッションは終わりましたが、最後の返事を読めませんでした。`claude logs {handle}` で確かめてください。")
+                    });
+                if let Err(e) = store.finish_run_scoped(run.run_id, "review", &report, native) {
+                    store.finish_run(run.run_id, "failed", &e.to_string())?;
+                }
+                ended += 1;
+            }
+            Some("blocked") => store.progress(run.run_id, "blocked")?,
+            _ => store.progress(run.run_id, "background")?,
+        }
+    }
+    Ok(ended)
+}
+
+/// The last top-level assistant text in a Claude Code transcript.
+fn last_reply(home: &Path, session: &str) -> Option<String> {
+    const TAIL: u64 = 8 * 1024 * 1024;
+    let file = format!("{session}.jsonl");
+    let path = fs::read_dir(home.join("projects"))
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path().join(&file))
+        .find(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))?;
+    let mut handle = File::open(path).ok()?;
+    let len = handle.metadata().ok()?.len();
+    if len > TAIL {
+        use std::io::{Seek, SeekFrom};
+        handle.seek(SeekFrom::Start(len - TAIL)).ok()?;
+    }
+    let mut text = String::new();
+    for line in BufReader::new(handle.take(TAIL)).split(b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(&line.ok()?) else {
+            continue;
+        };
+        if v["type"] != "assistant" || v["isSidechain"] == true {
+            continue;
+        }
+        let parts = v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !parts.trim().is_empty() {
+            text = parts;
+        }
+    }
+    let text = clean(&text);
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Remove a finished background run's session with the CLI's own command.
+/// lazygtd never deletes the workspace itself.
+pub fn cleanup(store: &mut dyn Store, id: i64, run: i64, config: &Config) -> Result<()> {
+    if !config.background {
+        return Err("agent-cleanup needs a configuration with background: true".into());
+    }
+    let bg = store
+        .background_run(id, run)?
+        .ok_or("no background run with this id on this item")?;
+    if bg.running {
+        return Err("the run is still running; wait for it to finish".into());
+    }
+    if bg.cleaned {
+        return Err("this run was already cleaned up".into());
+    }
+    let handle = bg.handle.ok_or("this run never started a session")?;
+    let (status, _) = run_cli(&mut config.cli(&["rm", &handle])?)?;
+    if !status.success() {
+        return Err(format!("{} rm {handle} failed ({status})", config.provider.name()).into());
+    }
+    store.mark_cleaned(run)?;
+    println!(
+        "{}",
+        serde_json::json!({"id": id, "run": run, "background": handle, "cleaned": true})
+    );
+    Ok(())
+}
+
+/// Run a short CLI command with no input and collect at most 16 MiB of output.
+fn run_cli(cmd: &mut Command) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let reader = thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.take(LIMIT + 1).read_to_end(&mut out).map(|_| out)
+    });
+    let deadline = Instant::now() + CLI_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "agent CLI timed out",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let out = reader
+        .join()
+        .map_err(|_| io::Error::other("could not read agent CLI output"))??;
+    if out.len() as u64 > LIMIT {
+        return Err(io::Error::other("agent CLI output exceeded 16 MiB"));
+    }
+    Ok((status, out))
 }
 
 #[derive(Default)]
@@ -1077,6 +1401,7 @@ mod tests {
             workspace: Path::new("/fixture"),
             session_mode: SessionMode::Ephemeral,
             resume: None,
+            background: None,
         }
     }
 
