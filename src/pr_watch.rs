@@ -314,6 +314,8 @@ impl Client {
 
 const REPO_FILTER: &str = ".visibility";
 const PULL_FILTER: &str = r#"if .base.repo.private == false then .state else "unavailable" end"#;
+/// With `--watch-private`, any repository the gh login can read.
+const ANY_PULL_FILTER: &str = ".state";
 
 fn curl_scalar(output: &str, filter: &str) -> Result<String, ()> {
     let (json, status) = output.rsplit_once('\n').ok_or(())?;
@@ -350,10 +352,26 @@ enum State {
 fn pull_status(
     pull: &Pull,
     public: &mut BTreeMap<Repo, bool>,
+    private: bool,
     mut get: impl FnMut(&str, &str) -> Result<String, ()>,
 ) -> State {
     let repo = (pull.owner.clone(), pull.repo.clone());
     let endpoint = format!("repos/{}/{}", pull.owner, pull.repo);
+    if private {
+        // Only the repository name and PR number go out, as for public ones.
+        // A PR the login cannot read stays in waiting.
+        return match get(
+            &format!("{endpoint}/pulls/{}", pull.number),
+            ANY_PULL_FILTER,
+        )
+        .as_deref()
+        .map(str::trim)
+        {
+            Ok("closed") => State::Closed,
+            Ok("open") => State::Open,
+            _ => State::Unavailable,
+        };
+    }
     let visible = *public.entry(repo).or_insert_with(
         || matches!(get(&endpoint, REPO_FILTER).as_deref(), Ok(s) if s.trim() == "public"),
     );
@@ -490,6 +508,7 @@ impl Drop for Worker {
 
 pub struct Watcher {
     client: Client,
+    private: bool,
     next: Option<Instant>,
     delay: Duration,
     after: i64,
@@ -505,9 +524,22 @@ impl Watcher {
         Self::with_transport(path, Transport::Curl)
     }
 
+    /// Also read private repositories with the gh login (`--watch-private`).
+    /// Only for the gh transport; never saved in the DB.
+    pub fn include_private(mut self) -> io::Result<Self> {
+        if !matches!(self.client.transport, Transport::Gh) {
+            return Err(io::Error::other(
+                "--watch-private needs --watch-github (gh)",
+            ));
+        }
+        self.private = true;
+        Ok(self)
+    }
+
     fn with_transport(path: &Path, transport: Transport) -> io::Result<Self> {
         Ok(Self {
             client: Client::new(path, transport)?,
+            private: false,
             next: None,
             delay: INTERVAL,
             after: 0,
@@ -559,6 +591,7 @@ impl Watcher {
             return Ok(0);
         }
         let client = self.client.clone();
+        let private = self.private;
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&cancel);
@@ -568,7 +601,7 @@ impl Watcher {
                 let deadline = Instant::now() + BATCH_TIMEOUT;
                 let mut public = BTreeMap::new();
                 let result = sweep(targets, |pull| {
-                    pull_status(pull, &mut public, |endpoint, filter| {
+                    pull_status(pull, &mut public, private, |endpoint, filter| {
                         client.get(endpoint, filter, deadline, &signal)
                     })
                 });
@@ -657,6 +690,82 @@ esac
         assert_eq!(watcher.next, Some(now + INTERVAL * 2));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_repositories_are_read_only_with_the_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Temp(env::temp_dir().join(format!(
+            "lazygtd-pr-watch-private-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        let exe = dir.0.join("gh");
+        // A private repository: PR 1 is readable and closed, PR 2 is not
+        // readable with this login. Every call is logged.
+        fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s %s\n' "$7" "$8" >> '{log}'
+case "$8" in
+  repos/owner/repo) printf 'private\n' ;;
+  repos/owner/repo/pulls/1) test "$7" = ".state"; printf 'closed\n' ;;
+  repos/owner/repo/pulls/2) exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+                log = dir.0.join("calls").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |watcher: &mut Watcher, store: &mut Sqlite| {
+            let now = Instant::now();
+            watcher.tick(store, now).unwrap();
+            let deadline = now + Duration::from_secs(10);
+            while watcher.worker.is_some() {
+                let _ = watcher.tick(store, now);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let mut store = Sqlite::demo().unwrap();
+        let readable = item(&mut store, A);
+        let forbidden = item(&mut store, B);
+        let mut public_only = Watcher::new(&exe).unwrap();
+        run(&mut public_only, &mut store);
+        assert_eq!(store.show(readable.id).unwrap().box_id, "waiting");
+        assert_eq!(
+            fs::read_to_string(dir.0.join("calls")).unwrap(),
+            ".visibility repos/owner/repo\n"
+        );
+
+        fs::remove_file(dir.0.join("calls")).unwrap();
+        let mut private = Watcher::new(&exe).unwrap().include_private().unwrap();
+        run(&mut private, &mut store);
+        assert_eq!(store.show(readable.id).unwrap().box_id, "next");
+        assert_eq!(store.show(forbidden.id).unwrap().box_id, "waiting");
+        let calls = fs::read_to_string(dir.0.join("calls")).unwrap();
+        assert!(!calls.contains(".visibility"), "{calls}");
+        assert!(calls.contains(".state repos/owner/repo/pulls/1"), "{calls}");
+
+        let curl = dir.0.join("curl");
+        fs::copy(&exe, &curl).unwrap();
+        assert!(Watcher::new_curl(&curl).unwrap().include_private().is_err());
+    }
+
     #[test]
     fn curl_rejects_non_200_invalid_private_or_unrecognized_results() {
         let public = r#"{"visibility":"public","private":false}"#;
@@ -724,7 +833,7 @@ esac
             let mut public = BTreeMap::new();
             let mut calls = Vec::new();
             assert_eq!(
-                pull_status(&pull, &mut public, |endpoint, filter| {
+                pull_status(&pull, &mut public, false, |endpoint, filter| {
                     calls.push((endpoint.to_owned(), filter.to_owned()));
                     visibility.map(str::to_owned)
                 }),
@@ -741,9 +850,12 @@ esac
                 _ => unreachable!(),
             }
         };
-        assert_eq!(pull_status(&pull, &mut public, &mut lookup), State::Closed);
         assert_eq!(
-            pull_status(&parse(B).unwrap(), &mut public, &mut lookup),
+            pull_status(&pull, &mut public, false, &mut lookup),
+            State::Closed
+        );
+        assert_eq!(
+            pull_status(&parse(B).unwrap(), &mut public, false, &mut lookup),
             State::Unavailable
         );
     }

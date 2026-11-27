@@ -21,6 +21,7 @@ No command: open TUI; --demo uses disposable in-memory data.
 --agent-config PATH opens TUI with opt-in, confirmed remote dispatch.\n\
 --watch-github-curl /absolute/path/to/curl enables unauthenticated public PR checks while TUI runs.\n\
 --watch-github /absolute/path/to/gh uses an existing official GitHub CLI login instead.\n\
+--watch-private (with --watch-github) also reads private repositories the gh login can read.\n\
 --codex-review [--approved-note PATH] adds interactive Codex app-server review to --agent-config.\n\
 --claude-review shows live Claude questions/approval waits in Next Actions.\n\
 Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE]...\n\
@@ -379,6 +380,7 @@ struct TuiOptions<'a> {
     agent: Option<&'a str>,
     gh: Option<&'a str>,
     curl: Option<&'a str>,
+    private: bool,
     review: Option<crate::review_agent::Provider>,
     note: Option<&'a str>,
 }
@@ -417,12 +419,19 @@ fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
                 });
                 rest
             }
+            ["--watch-private", rest @ ..] if !options.private => {
+                options.private = true;
+                rest
+            }
             ["--approved-note", value, rest @ ..] if options.note.is_none() => {
                 options.note = Some(value);
                 rest
             }
             _ => return Err("invalid or duplicate TUI options; see --help".into()),
         };
+    }
+    if options.private && options.gh.is_none() {
+        return Err("--watch-private needs --watch-github (gh)".into());
     }
     if (options.review.is_some() && options.agent.is_none())
         || (options.note.is_some() && options.review != Some(crate::review_agent::Provider::Codex))
@@ -472,6 +481,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             "--agent-config"
                 | "--watch-github"
                 | "--watch-github-curl"
+                | "--watch-private"
                 | "--codex-review"
                 | "--claude-review"
                 | "--approved-note",
@@ -521,7 +531,14 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 .map(|p| crate::agent::Config::load(std::path::Path::new(p)))
                 .transpose()?;
             let watcher = match (options.gh, options.curl) {
-                (Some(gh), None) => Some(crate::pr_watch::Watcher::new(std::path::Path::new(gh))?),
+                (Some(gh), None) => {
+                    let watcher = crate::pr_watch::Watcher::new(std::path::Path::new(gh))?;
+                    Some(if options.private {
+                        watcher.include_private()?
+                    } else {
+                        watcher
+                    })
+                }
                 (None, Some(curl)) => Some(crate::pr_watch::Watcher::new_curl(
                     std::path::Path::new(curl),
                 )?),

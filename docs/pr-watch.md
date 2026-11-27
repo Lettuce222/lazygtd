@@ -24,6 +24,23 @@ GitHub CLI は事前に `github.com` で認証する。公開リポジトリの�
 「連絡待ち」に残る。通常は90秒間隔で、確認不能が続くと最長15分まで間隔を延ばす。
 アプリを閉じている間は動かない。別途確認した結果を扱う `watch-resolve` は従来通り。
 
+## 非公開のリポジトリも読む（`--watch-private`）
+
+仕事のリポジトリが非公開のときは、`--watch-github` に `--watch-private` を足す。
+
+```sh
+lazygtd --db /absolute/path/to/tasks.db --watch-github /usr/bin/gh --watch-private
+```
+
+- フラグを足したときだけ、公開かどうかを確かめずに、gh の認証で PR の状態（`.state`）を読む。
+  DB には保存せず、起動ごとに要る。`--watch-github-curl` とは組み合わせられない。
+- GitHub に送るのは、公開のときと同じくリポジトリ名と PR 番号（と gh の認証情報）だけ。
+- 読めない PR（権限が無い、存在しない、通信エラー）は、今までどおり連絡待ちに残す。
+- 使うのは、`gh auth status` で出る github.com のアカウントと、そのトークンの権限。
+  非公開のリポジトリを読める権限（classic なら `repo`、fine-grained なら対象のリポジトリの
+  Pull requests の読み取り）が要る。`GH_TOKEN` や `GITHUB_TOKEN` があれば、そちらが使われる。
+  読ませたくないリポジトリまで読めるアカウントなら、読む範囲を絞ったトークンを使う。
+
 ## GitHub CLI を使わない場合
 
 公式の `curl` があれば、認証せずに監視できる。WSL や Linux の例：
