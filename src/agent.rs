@@ -957,6 +957,7 @@ pub fn run_verified(
     }
     let mut cmd = config.command()?;
     let run = store.start_run_scoped(id, rev, config.provider.name(), scope)?;
+    cmd.envs(run_env(store, id, run));
     let result = (|| {
         let input = store.run_input(run).map_err(io::Error::other)?;
         if expected.is_some_and(|approved| approved != input) {
@@ -990,6 +991,19 @@ pub fn run_verified(
     Ok(store.latest_run(id)?)
 }
 
+/// Tell the agent which item and run it is, and which DB to call back into
+/// (`agent-report`, `question-import` with `run_id`).
+fn run_env(store: &dyn Store, id: i64, run: i64) -> Vec<(&'static str, OsString)> {
+    let mut env = vec![
+        ("LAZYGTD_ITEM", id.to_string().into()),
+        ("LAZYGTD_RUN", run.to_string().into()),
+    ];
+    if let Some(path) = store.db_path() {
+        env.push(("LAZYGTD_DB", path.into_os_string()));
+    }
+    env
+}
+
 /// How long the CLI's own launch, list and remove commands may take.
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 /// Prompts are passed on the command line for a background launch.
@@ -1013,7 +1027,9 @@ fn launch_background(
         if input.len() > BACKGROUND_PROMPT_LIMIT {
             return Err("prompt is too long for a background launch".into());
         }
-        let (status, _) = run_cli(&mut config.background_command(&name, &input)?)?;
+        let mut cmd = config.background_command(&name, &input)?;
+        cmd.envs(run_env(store, id, run));
+        let (status, _) = run_cli(&mut cmd)?;
         if !status.success() {
             return Err(format!(
                 "{} --bg did not start a session ({status}); check CLI login and workspace trust",

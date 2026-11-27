@@ -118,6 +118,11 @@ pub trait Store {
     fn send_message(&mut self, id: i64, rev: i64, text: &str, actor: &str) -> Result<Item>;
     /// An agent's unread reply outside any run.
     fn reply(&mut self, id: i64, rev: i64, text: &str, actor: &str) -> Result<Item>;
+    /// A running agent's unread report, bound to its run. Refused unless the
+    /// run is the item's running run.
+    fn report(&mut self, id: i64, run: i64, text: &str, actor: &str) -> Result<Item>;
+    /// The database file, passed to agents so they can call the CLI back.
+    fn db_path(&self) -> Option<std::path::PathBuf>;
     fn mark_read(&mut self, id: i64, through: i64) -> Result<()>;
     fn agent_prompt(&self, id: i64) -> Result<String>;
     fn run_input(&self, run: i64) -> Result<String>;
@@ -574,7 +579,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=8) => {}
+            (APP_ID, 1..=9) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -602,7 +607,10 @@ impl Sqlite {
         }
         if ver < 8 {
             tx.execute_batch(crate::background::SCHEMA)?;
-            tx.pragma_update(None, "user_version", 8)?;
+        }
+        if ver < 9 {
+            tx.execute_batch(questions::V9)?;
+            tx.pragma_update(None, "user_version", 9)?;
         }
         tx.commit()?;
         if file {
@@ -787,6 +795,20 @@ fn require_idle(tx: &Connection, id: i64) -> Result<()> {
         |r| r.get::<_, bool>(0),
     )? {
         return Err(StoreError::Invalid("an agent run is active for this task"));
+    }
+    Ok(())
+}
+
+/// The run must be the item's running run.
+pub(crate) fn require_running(c: &Connection, id: i64, run: i64) -> Result<()> {
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_run WHERE id=? AND item_id=? AND state='running')",
+        params![run, id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::Invalid(
+            "run is not the running run of this item",
+        ));
     }
     Ok(())
 }
@@ -1120,6 +1142,32 @@ impl Store for Sqlite {
         tx.commit()?;
         Ok(item)
     }
+    fn report(&mut self, id: i64, run: i64, text: &str, actor: &str) -> Result<Item> {
+        let text = checked_body(text.trim())?;
+        if text.is_empty() {
+            return Err(StoreError::Invalid("report must not be empty"));
+        }
+        let actor = self::actor(actor)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        show(&tx, id)?;
+        require_running(&tx, id, run)?;
+        talk::agent(&tx, id, run, &text)?;
+        tx.execute("UPDATE item SET revision=revision+1 WHERE id=?", [id])?;
+        let item = show(&tx, id)?;
+        record(&tx, &item, "reply", actor)?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    fn db_path(&self) -> Option<std::path::PathBuf> {
+        self.0
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     fn mark_read(&mut self, id: i64, through: i64) -> Result<()> {
         Ok(talk::mark_read(&self.0, id, through)?)
     }
@@ -1419,7 +1467,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch("DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
+        old.0.execute_batch("ALTER TABLE local_question DROP COLUMN run_id; DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1583,7 +1631,8 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "DROP TABLE agent_background;
+                "ALTER TABLE local_question DROP COLUMN run_id;
+                 DROP TABLE agent_background;
                  ALTER TABLE item DROP COLUMN archived;
                  ALTER TABLE event RENAME TO event_v7;
                  {}

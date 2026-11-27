@@ -29,6 +29,7 @@ Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE].
           list [--json] [--box BOX] [--assignee me|agent] [--done | --open] [--all]\n\
           show ID [--with conversation,steps]\n\
 Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation ID\n\
+       agent-report ID --run RUN (TEXT | -) (a running agent's report)\n\
        assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
        agent-preview ID CONFIG | agent-run ID REV CONFIG --send\n\
        agent-cleanup ID RUN CONFIG (remove a finished background session)\n\
@@ -38,7 +39,7 @@ Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY
       step-order PROJECT REV ITEM... | watch-resolve ID REV CLOSED_URL...
 \
       Fields: due follow_up who then watch outcome short links since source workspace\n\
-Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply.\n\
+Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply, agent-report.\n\
 Writes: --by NAME records the change as agent:NAME. -- ends options.\n\
 Ask: questions [ID CHOICE] | question-import JSON | question-reply ID TEXT | question-reason ID TEXT\n\
 Boxes: inbox, next, projects, waiting, someday, reference (review and desk are legacy IDs)\n\
@@ -74,6 +75,7 @@ enum Action<'a> {
     Reopen(i64, i64),
     Message(i64, i64, &'a str),
     Reply(i64, i64, String),
+    Report(i64, i64, String),
     Conversation(i64),
     Assign(i64, i64, &'a str),
     Instruct(i64, i64, &'a str),
@@ -98,12 +100,14 @@ struct Flags<'a> {
     body_stdin: bool,
     as_role: Option<&'a str>,
     with: Option<&'a str>,
+    run: Option<&'a str>,
     all: bool,
     done: bool,
     open: bool,
 }
 
-const VALUE_FLAGS: [&str; 8] = [
+const VALUE_FLAGS: [&str; 9] = [
+    "--run",
     "--by",
     "--box",
     "--assignee",
@@ -142,6 +146,7 @@ impl<'a> Flags<'a> {
                 }
                 match name {
                     "--by" => flags.by = Some(value),
+                    "--run" => flags.run = Some(value),
                     "--box" => flags.box_id = Some(value),
                     "--assignee" => flags.assignee = Some(value),
                     "--meta" => {
@@ -618,6 +623,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         )?,
         Action::Message(id, rev, body) => print_json(&store.send_message(id, rev, body, actor)?)?,
         Action::Reply(id, rev, body) => print_json(&store.reply(id, rev, &body, actor)?)?,
+        Action::Report(id, run, body) => print_json(&store.report(id, run, &body, actor)?)?,
         Action::Conversation(id) => {
             store.show(id)?;
             print_json(&store.conversation(id)?)?;
@@ -686,6 +692,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         ],
         "edit-body" | "step-add" => &body_flags,
         "reply" => &["--by", "--body-file", "--body", "--as"],
+        "agent-report" => &["--by", "--body-file", "--body", "--run"],
         "list" => &["--json", "--box", "--assignee", "--done", "--open", "--all"],
         "show" => &["--with"],
         "retitle" | "move" | "done" | "archive" | "reopen" | "meta" | "step-attach"
@@ -696,7 +703,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
     flags.allow(command, allowed)?;
     let actor = flags.actor(match command {
         "watch-resolve" => "system:watch",
-        "reply" => "agent",
+        "reply" | "agent-report" => "agent",
         _ => "user",
     })?;
     let action = match positional.as_slice() {
@@ -784,6 +791,13 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
                     .ok_or("reply needs TEXT, - or --body-file")?,
             )
         }
+        ["agent-report", id, rest @ ..] if rest.len() <= 1 => Action::Report(
+            number(id)?,
+            number(flags.run.ok_or("agent-report needs --run RUN")?)?,
+            flags
+                .body(rest.first().copied(), true)?
+                .ok_or("agent-report needs TEXT, - or --body-file")?,
+        ),
         ["conversation", id] => Action::Conversation(number(id)?),
         ["assign", id, rev, who] => Action::Assign(number(id)?, number(rev)?, who),
         ["instruct", id, rev, instructions] => {

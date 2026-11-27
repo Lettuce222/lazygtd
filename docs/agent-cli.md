@@ -105,6 +105,29 @@ lazygtd reply 12 11 --as agent --body-file report.md --by researcher
   ユーザーが読むと既読になる。
 - 次にその項目を lazygtd から実行するとき、この返事は「これまでの会話」としてプロンプトに入る。
 - `message ID REV TEXT` はユーザーからの指示で、次の実行に渡す待ちの行に入る。エージェントの返事には使わない。
+- `reply` は、実行が動いている項目には書けない。動いている実行からは、下の `agent-report` を使う。
+
+## 動いている実行から報告する・問う
+
+lazygtd から起動したエージェントには、次の環境変数を渡す。
+
+| 変数 | 中身 |
+| --- | --- |
+| `LAZYGTD_ITEM` | 項目の ID |
+| `LAZYGTD_RUN` | 実行の ID |
+| `LAZYGTD_DB` | DB のファイルのパス（CLI の `--db` に渡す） |
+
+```sh
+lazygtd --db "$LAZYGTD_DB" agent-report "$LAZYGTD_ITEM" --run "$LAZYGTD_RUN" --body-file progress.md
+```
+
+- `agent-report ID --run RUN (TEXT | - | --body-file PATH)` は、実行に結んだ agent の返事（未読）として会話に入る。
+  revision は要らない。RUN がその項目の動いている実行でなければ断る（終わった実行、ほかの項目の実行も）。
+  event は kind `reply`、actor は既定で `agent`（`--by NAME` で `agent:NAME`）。
+- `question-import JSON` の JSON に `run_id` を書くと、問いがその実行に結ばれる。`item_id` が要り、
+  RUN がその項目の動いている実行でなければ断る。`questions` の一覧に `run_id` が出る。
+- バックグラウンドの実行（[background-runs.md](background-runs.md)）でも、環境変数は `claude --bg` に渡す。
+  セッションに届くかは CLI の動きによる。届かないときは、セッション名 `lazygtd-<項目>-<実行>` から読み取れる。
 
 ## 出力の JSON
 
@@ -143,4 +166,4 @@ lazygtd reply 12 11 --as agent --body-file report.md --by researcher
 どの書き込みも event の表に 1 行を残す（kind は `add` `move` `done` `archive` `reopen` `retitle` `edit-body`
 `assign` `instruct` `message` `reply` `plan-meta` `step-attach` `step-detach` `step-reorder`）。
 ステップの繰り上げなどの規則による変更は、actor `system:planning` で残る。
-DB の版は v8。v1〜v7 の DB は開いたときに移行し、古いアプリでは開けなくなる。
+DB の版は v9。v1〜v8 の DB は開いたときに移行し、古いアプリでは開けなくなる。

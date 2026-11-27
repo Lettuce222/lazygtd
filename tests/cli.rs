@@ -786,6 +786,7 @@ rm)
   grep -v "^$2 " "$dir/sessions" > "$dir/sessions.new"; mv "$dir/sessions.new" "$dir/sessions"; exit 0;;
 esac
 : > "$dir/args"
+env | grep '^LAZYGTD_' | sort > "$dir/env"
 for a in "$@"; do printf '%s\n' "$a" >> "$dir/args"; done
 name=''; prev=''
 for a in "$@"; do [ "$prev" = --name ] && name=$a; prev=$a; done
@@ -1075,4 +1076,123 @@ fn items_choose_a_configured_workspace_and_optional_worktree() {
     let mut relative = base.clone();
     relative["workspaces"][0]["path"] = json!("alpha");
     rejected(relative, "existing absolute local directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_agent_reports_and_asks_on_its_own_run() {
+    use serde_json::json;
+    use std::fs;
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let exe = fake_background_claude(&root);
+    let db = root.join("agent.db");
+    let config = root.join("agent.json");
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config_arg = config.to_str().unwrap();
+    fs::write(
+        &config,
+        json!({"provider":"claude","executable":exe,"workspace":workspace,
+            "mode":"trusted","session_mode":"persist","background":true})
+        .to_string(),
+    )
+    .unwrap();
+    let item = json(lazygtd(&["add", "Synthetic task", "--assignee", "agent"]))["id"].to_string();
+    json(lazygtd(&["instruct", &item, "1", "synthetic directions"]));
+    let other = json(lazygtd(&["add", "Synthetic other"]))["id"].to_string();
+    let run = json(lazygtd(&["agent-run", &item, "2", config_arg, "--send"]))["id"].to_string();
+
+    let env = fs::read_to_string(root.join("env")).unwrap();
+    assert!(env.contains(&format!("LAZYGTD_ITEM={item}\n")), "{env}");
+    assert!(env.contains(&format!("LAZYGTD_RUN={run}\n")), "{env}");
+    assert!(
+        env.contains(&format!("LAZYGTD_DB={}\n", db.display())),
+        "{env}"
+    );
+
+    let reported = json(lazygtd(&[
+        "agent-report",
+        &item,
+        "--run",
+        &run,
+        "halfway there",
+    ]));
+    assert_eq!(reported["unread_reply"], true);
+    let conversation = json(lazygtd(&["conversation", &item]));
+    let last = conversation.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (
+            last["role"].as_str(),
+            last["body"].as_str(),
+            last["run_id"].to_string()
+        ),
+        (Some("agent"), Some("halfway there"), run.clone())
+    );
+    assert_eq!(t.events(item.parse().unwrap()).last().unwrap().1, "reply");
+    let body = root.join("report.md");
+    fs::write(&body, "from a file\n").unwrap();
+    json(lazygtd(&[
+        "agent-report",
+        &item,
+        "--run",
+        &run,
+        "--body-file",
+        body.to_str().unwrap(),
+        "--by",
+        "worker-1",
+    ]));
+    assert_eq!(
+        t.events(item.parse().unwrap()).last().unwrap().2,
+        "agent:worker-1"
+    );
+    fails(
+        lazygtd(&["agent-report", &item, "--run", "999", "x"]),
+        "not the running run",
+    );
+    fails(
+        lazygtd(&["agent-report", &other, "--run", &run, "x"]),
+        "not the running run",
+    );
+    fails(lazygtd(&["agent-report", &item, "x"]), "needs --run");
+
+    let question = |value: Value| {
+        let path = root.join("question.json");
+        fs::write(&path, value.to_string()).unwrap();
+        lazygtd(&["question-import", path.to_str().unwrap()])
+    };
+    let asked = |item: &str, run: Option<&str>| {
+        let mut q = json!({"item_id": item.parse::<i64>().unwrap(), "kind": "worker",
+            "title": "Which fixture next?", "body": "Synthetic choice",
+            "choices": [{"id": 1, "label": "First", "recommended": true}]});
+        if let Some(run) = run {
+            q["run_id"] = json!(run.parse::<i64>().unwrap());
+        }
+        q
+    };
+    assert!(question(asked(&item, Some(&run))).status.success());
+    let listed = json(lazygtd(&["questions"]));
+    assert_eq!(listed[0]["run_id"].to_string(), run);
+    fails(question(asked(&other, Some(&run))), "run_id");
+    let mut orphan = asked(&item, Some(&run));
+    orphan.as_object_mut().unwrap().remove("item_id");
+    fails(question(orphan), "item_id");
+
+    set_session_state(&root, "bg00000", "done");
+    json(lazygtd(&["agent-status", &item, config_arg]));
+    fails(
+        lazygtd(&["agent-report", &item, "--run", &run, "late"]),
+        "not the running run",
+    );
+    fails(question(asked(&item, Some(&run))), "run_id");
 }
