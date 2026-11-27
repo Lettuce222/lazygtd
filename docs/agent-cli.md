@@ -129,6 +129,28 @@ lazygtd --db "$LAZYGTD_DB" agent-report "$LAZYGTD_ITEM" --run "$LAZYGTD_RUN" --b
 - バックグラウンドの実行（[background-runs.md](background-runs.md)）でも、環境変数は `claude --bg` に渡す。
   セッションに届くかは CLI の動きによる。届かないときは、セッション名 `lazygtd-<項目>-<実行>` から読み取れる。
 
+## 問いの答えを届ける
+
+実行に結んだ問い（`run_id` のある kind `desk`・`worker`）に答えると、答えは「送る待ち」になる。
+その実行（と項目のほかの実行）が止まったら、lazygtd はその実行の保存されたセッションを再開し
+（Claude Code は `--resume`、[バックグラウンド](background-runs.md)の設定なら `--bg --resume`）、次の文だけを送る。
+
+```text
+lazygtd からの答えです（承認ではありません）
+
+問い: <問いの題>
+答え: <選んだ選択肢の番号と文面、または書いた文>
+```
+
+- TUI を `--agent-config` で開いていれば、10 秒ごとに送る待ちの答えを送る。CLI では
+  `lazygtd question-deliver QUESTION CONFIG` で送る（実行が動いていれば断り、送る待ちのまま）。
+- 送れなかったら、項目の詳細に「届いていません」と理由を出す。TUI の `R` か `question-deliver` で送り直す。
+  `question-status QUESTION` は状態（`pending` `sent` `failed`）と理由、送った実行を JSON で出す。
+- 問いを出した実行が保存型のセッション（`session_mode: persist`）でなければ、再開できないので送らない。
+  項目の作業場所や provider がその実行と違うときも送らない。
+- kind `approval`・`permission` の答えは、この口では送らない（記録だけ）。
+- 送った文は、会話にユーザーの発言として、送った実行に結んで残る。
+
 ## 出力の JSON
 
 `add`・`show`・書き込みの結果と、`list --json` の要素は、次の形の項目になる。

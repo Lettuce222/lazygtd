@@ -697,6 +697,18 @@ impl Config {
         Ok(config)
     }
 
+    /// The same configuration, resuming one exact saved session.
+    fn resuming(&self, native: &str) -> Result<Self> {
+        if !sessions::valid_id(native) {
+            return Err("invalid native session".into());
+        }
+        Ok(Self {
+            session_mode: SessionMode::Persist,
+            resume_session: Some(native.to_owned()),
+            ..self.clone()
+        })
+    }
+
     fn choose(&self, candidate: &Candidate) -> Self {
         Self {
             workspace: candidate.path.clone(),
@@ -953,10 +965,30 @@ pub fn run_verified(
         store.check_session(id, config.provider.name(), scope)?;
     }
     if config.background {
-        return launch_background(store, id, rev, config, expected, scope);
+        let (run, name) = store.start_background_run(
+            id,
+            rev,
+            config.provider.name(),
+            scope,
+            config.max_parallel,
+        )?;
+        return launch_background(store, id, run, &name, config, expected);
     }
-    let mut cmd = config.command()?;
+    let cmd = config.command()?;
     let run = store.start_run_scoped(id, rev, config.provider.name(), scope)?;
+    foreground(store, id, run, cmd, config, scope, expected)
+}
+
+/// Run a started foreground run to its end and record the result.
+fn foreground(
+    store: &mut dyn Store,
+    id: i64,
+    run: i64,
+    mut cmd: Command,
+    config: &Config,
+    scope: Option<sessions::Request<'_>>,
+    expected: Option<&str>,
+) -> Result<Option<crate::store::AgentRun>> {
     cmd.envs(run_env(store, id, run));
     let result = (|| {
         let input = store.run_input(run).map_err(io::Error::other)?;
@@ -991,6 +1023,98 @@ pub fn run_verified(
     Ok(store.latest_run(id)?)
 }
 
+/// Deliver the answer to a run's desk or worker question by resuming the
+/// run's saved session. The whole input is the marked answer. While the
+/// asking run (or any run on the item) is running, the answer stays pending.
+pub fn deliver(
+    store: &mut dyn Store,
+    question: i64,
+    config: &Config,
+) -> Result<Option<crate::store::AgentRun>> {
+    let delivery = store
+        .delivery(question)?
+        .ok_or("this question has no answer to deliver")?;
+    if delivery.state == "sent" {
+        return Err("this answer was already delivered".into());
+    }
+    let id = delivery.item_id;
+    if store
+        .latest_run(id)?
+        .is_some_and(|run| run.state == "running")
+    {
+        return Err(
+            "a run is still running on this item; the answer is sent after it stops".into(),
+        );
+    }
+    let prepared = (|| -> Result<(Config, String)> {
+        let (provider, workspace, native) = store
+            .run_session(delivery.run_id)?
+            .ok_or("the asking run kept no saved session; the answer cannot be sent by resuming")?;
+        let native = native.ok_or("the asking run has no confirmed session to resume")?;
+        if provider != config.provider.name() {
+            return Err(
+                format!("the asking run used {provider}; use a {provider} configuration").into(),
+            );
+        }
+        let config = config.for_item(&store.show(id)?)?.resuming(&native)?;
+        if config.workspace.to_str() != Some(workspace.as_str()) {
+            return Err(
+                "the item's workspace differs from the asking run's; choose it again".into(),
+            );
+        }
+        Ok((config, native))
+    })();
+    let (config, _) = match prepared {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            store.set_delivery(question, "failed", Some(&e.to_string()), None)?;
+            return Err(e);
+        }
+    };
+    let scope = config.session_request()?;
+    let started = (|| -> Result<(i64, Option<String>)> {
+        if let Some(scope) = scope {
+            store.check_session(id, config.provider.name(), scope)?;
+        }
+        let cmd = (!config.background).then(|| config.command()).transpose()?;
+        let (run, name) = store.start_answer_run(
+            question,
+            config.provider.name(),
+            scope,
+            config.background.then_some(config.max_parallel),
+        )?;
+        match (cmd, name) {
+            (_, Some(name)) => launch_background(store, id, run, &name, &config, None),
+            (Some(cmd), None) => foreground(store, id, run, cmd, &config, scope, None),
+            (None, None) => Err("no launch command".into()),
+        }
+        .map(|_| (run, None))
+        .map_err(|e| format!("{e} (run {run})").into())
+    })();
+    match started {
+        Ok((run, _)) => {
+            store.set_delivery(question, "sent", None, Some(run))?;
+            Ok(store.latest_run(id)?)
+        }
+        Err(e) if e.to_string().starts_with("max_parallel") => Err(e),
+        Err(e) => {
+            store.set_delivery(question, "failed", Some(&e.to_string()), None)?;
+            Err(e)
+        }
+    }
+}
+
+/// Deliver every pending answer whose run stopped. Returns how many were sent.
+pub fn deliver_ready(store: &mut dyn Store, config: &Config) -> Result<usize> {
+    let mut sent = 0;
+    for question in store.ready_deliveries()? {
+        if deliver(store, question, config).is_ok() {
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
 /// Tell the agent which item and run it is, and which DB to call back into
 /// (`agent-report`, `question-import` with `run_id`).
 fn run_env(store: &dyn Store, id: i64, run: i64) -> Vec<(&'static str, OsString)> {
@@ -1012,13 +1136,11 @@ const BACKGROUND_PROMPT_LIMIT: usize = 100_000;
 fn launch_background(
     store: &mut dyn Store,
     id: i64,
-    rev: i64,
+    run: i64,
+    name: &str,
     config: &Config,
     expected: Option<&str>,
-    scope: Option<sessions::Request<'_>>,
 ) -> Result<Option<crate::store::AgentRun>> {
-    let (run, name) =
-        store.start_background_run(id, rev, config.provider.name(), scope, config.max_parallel)?;
     let result = (|| -> Result<String> {
         let input = store.run_input(run)?;
         if expected.is_some_and(|approved| approved != input) {
@@ -1027,7 +1149,7 @@ fn launch_background(
         if input.len() > BACKGROUND_PROMPT_LIMIT {
             return Err("prompt is too long for a background launch".into());
         }
-        let mut cmd = config.background_command(&name, &input)?;
+        let mut cmd = config.background_command(name, &input)?;
         cmd.envs(run_env(store, id, run));
         let (status, _) = run_cli(&mut cmd)?;
         if !status.success() {
@@ -1038,9 +1160,9 @@ fn launch_background(
             .into());
         }
         let listed = list_sessions(config)?;
-        let mut matches = listed.iter().filter(|s| {
-            s.kind.as_deref() == Some("background") && s.name.as_deref() == Some(&name)
-        });
+        let mut matches = listed
+            .iter()
+            .filter(|s| s.kind.as_deref() == Some("background") && s.name.as_deref() == Some(name));
         match (matches.next(), matches.next()) {
             (Some(session), None) => session
                 .id

@@ -42,6 +42,7 @@ Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY
 Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply, agent-report.\n\
 Writes: --by NAME records the change as agent:NAME. -- ends options.\n\
 Ask: questions [ID CHOICE] | question-import JSON | question-reply ID TEXT | question-reason ID TEXT\n\
+     question-status ID | question-deliver ID CONFIG (resume the asking run with the answer)\n\
 Boxes: inbox, next, projects, waiting, someday, reference (review and desk are legacy IDs)\n\
 Maintenance: update installs the latest published lazygtd release.\n\
 Options: --help, --version";
@@ -60,6 +61,8 @@ enum Action<'a> {
     Recover(i64, i64),
     Questions,
     QuestionImport(&'a str),
+    QuestionStatus(i64),
+    QuestionDeliver(i64, &'a str),
     AnswerText(i64, bool, &'a str),
     Watch(i64, i64, Vec<&'a str>),
     Answer(i64, u8),
@@ -613,6 +616,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
             },
             crate::questions::now(),
         )?,
+        Action::QuestionStatus(id) => print_json(
+            &store
+                .delivery(id)?
+                .ok_or("this question has no answer to deliver")?,
+        )?,
+        Action::QuestionDeliver(id, path) => print_json(&crate::agent::deliver(
+            &mut store,
+            id,
+            &crate::agent::Config::load(std::path::Path::new(path))?,
+        )?)?,
         Action::Calendar(id, rev) => print_json(&store.calendar_action(id, rev, actor)?)?,
         Action::Recover(id, run) => store.recover_agent(id, run)?,
         Action::Questions => print_json(&store.questions(crate::questions::now())?)?,
@@ -774,6 +787,8 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         }
         ["questions"] => Action::Questions,
         ["question-import", path] if !demo => Action::QuestionImport(path),
+        ["question-status", id] => Action::QuestionStatus(number(id)?),
+        ["question-deliver", id, config] if !demo => Action::QuestionDeliver(number(id)?, config),
         [key @ ("question-reply" | "question-reason"), id, value] => {
             Action::AnswerText(number(id)?, *key == "question-reason", value)
         }

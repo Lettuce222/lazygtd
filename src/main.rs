@@ -860,6 +860,28 @@ impl Desk {
                         Err(e) => e.to_string(),
                     };
                 }
+                KeyCode::Char('R') if !self.demo && self.agent_config.is_some() => {
+                    // Queue failed answers of this item for another delivery.
+                    if let Some(id) = self.picked().map(|item| item.id) {
+                        let failed = self
+                            .store
+                            .deliveries(id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|d| d.state == "failed")
+                            .map(|d| d.question)
+                            .collect::<Vec<_>>();
+                        self.status = if failed.is_empty() {
+                            "送り直す答えはありません".into()
+                        } else {
+                            for question in &failed {
+                                let _ = self.store.set_delivery(*question, "pending", None, None);
+                            }
+                            self.last_poll = None;
+                            format!("答え {} 件を送り直します", failed.len())
+                        };
+                    }
+                }
                 KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => {
                     self.select(self.selected_box + 1)
                 }
@@ -978,6 +1000,14 @@ impl Desk {
 
     fn answer(&mut self, id: i64, answer: questions::Answer<'_>) {
         self.status = match self.store.answer(id, answer, questions::now()) {
+            Ok(()) if self.store.delivery(id).is_ok_and(|d| d.is_some()) => {
+                self.last_poll = None;
+                if self.agent_config.is_some() {
+                    "回答を記録しました。実行が止まっていれば、セッションを再開して送ります".into()
+                } else {
+                    "回答を記録しました。--agent-config で開くか question-deliver で送ります".into()
+                }
+            }
             Ok(()) => "回答をローカルに記録しました（外部操作なし）".into(),
             Err(e) => e.to_string(),
         };
@@ -1094,14 +1124,19 @@ impl Desk {
         let (Some(path), Some(config)) = (&self.profile_path, &self.agent_config) else {
             return;
         };
-        if !config.background()
+        let waiting = (config.background()
+            && self
+                .store
+                .background_runs()
+                .is_ok_and(|runs| !runs.is_empty()))
+            || self
+                .store
+                .ready_deliveries()
+                .is_ok_and(|ready| !ready.is_empty());
+        if !waiting
             || self
                 .last_poll
                 .is_some_and(|last| now.duration_since(last) < BACKGROUND_POLL)
-            || !self
-                .store
-                .background_runs()
-                .is_ok_and(|runs| !runs.is_empty())
         {
             return;
         }
@@ -1113,10 +1148,15 @@ impl Desk {
             let message = match store::Sqlite::open(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|mut store| {
-                    agent::poll_background(&mut store, &config).map_err(|e| e.to_string())
+                    let ended =
+                        agent::poll_background(&mut store, &config).map_err(|e| e.to_string())?;
+                    let sent =
+                        agent::deliver_ready(&mut store, &config).map_err(|e| e.to_string())?;
+                    Ok((ended, sent))
                 }) {
-                Ok(0) => String::new(),
-                Ok(n) => format!("バックグラウンドの実行が {n} 件終わりました"),
+                Ok((0, 0)) => String::new(),
+                Ok((ended, 0)) => format!("バックグラウンドの実行が {ended} 件終わりました"),
+                Ok((_, sent)) => format!("問いの答えを {sent} 件エージェントに送りました"),
                 Err(e) => format!("バックグラウンドの確認: {e}"),
             };
             let _ = tx.send(message);
@@ -1316,6 +1356,20 @@ impl Desk {
                     Err(e) => summary.push_str(&format!("\n\n実行状況の取得に失敗: {e}")),
                     Ok(None) => {}
                 }
+                for d in self.store.deliveries(x.id).unwrap_or_default() {
+                    let state = match d.state.as_str() {
+                        "pending" => "実行が止まったら送ります".to_owned(),
+                        "sent" => "届けました".to_owned(),
+                        _ => format!(
+                            "届いていません（{}）。R で送り直す",
+                            d.note.as_deref().unwrap_or("理由不明")
+                        ),
+                    };
+                    summary.push_str(&format!(
+                        "\n問い #{} の答え（実行 #{}）: {state}",
+                        d.question, d.run_id
+                    ));
+                }
                 if let Ok(messages) = self.store.conversation(x.id)
                     && !messages.is_empty()
                 {
@@ -1409,7 +1463,7 @@ impl Desk {
         );
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
-            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U: scroll\np: steps  t: settings  !: questions  Enter: reply\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
+            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U: scroll\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
             Mode::Add(draft) => popup(f, area, "Add Inbox item", editor_text(draft,"Enter: add"), 11),
             Mode::Instruct(_,draft) => popup(f,area,"Agent instructions",editor_text(draft,"Enter: save locally"),11),
             Mode::EditBody(_,draft)=>popup(f,area,"Edit body",editor_text(draft,"Enter: save"),11),
@@ -1426,7 +1480,8 @@ impl Desk {
                     let deadline=q.deadline.map(|d|format!("　残り{}秒",d.saturating_sub(questions::now()))).unwrap_or_default();
                     let opts=q.choices.iter().map(|o|format!("{}: {}{}",o.id,o.label,if o.recommended{"（推奨）"}else{""})).collect::<Vec<_>>().join("\n");
                     let text=if matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker){"　t: 自由記入"}else{""};
-                    let content=format!("{}{deadline}\n\n{}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
+                    let bound=q.run_id.filter(|_|matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker)).map(|run|format!("\n実行 #{run} の問い。答えると、そのセッションを再開して送ります（承認ではありません）")).unwrap_or_default();
+                    let content=format!("{}{deadline}{bound}\n\n{}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
                     let width=area.width.min(70);let height=21.min(area.height-2);
                     let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
                     let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));

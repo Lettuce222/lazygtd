@@ -41,6 +41,8 @@
   信頼する起動のClaude Codeは、[バックグラウンドで並べて](background-runs.md)動かせる。
 - `question-import JSON` と `question-reply` / `question-reason` は
   手元の連携口。この口での登録・回答はローカルのみで、MCPやコマンドを許可しない。
+  実行に結んだ問い（kind desk・worker）の答えだけは、[その実行のセッションを再開して](agent-cli.md#問いの答えを届ける)
+  印付きで送る。承認と許可の問いの答えは送らない。
   別の[Codex対話モード](approvals.md)では、実行中の要求に拒否または中断を返し、
   明示指定したメモだけ全文の確認後に一度だけ渡せる。
   機密の問いを登録する場合は `"hidden": true` とし、TUIとCLIの一覧・回答から除外する。
