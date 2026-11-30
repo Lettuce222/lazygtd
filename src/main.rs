@@ -1654,10 +1654,19 @@ impl Desk {
             _ if self.picked().is_some() => ("Enter: 指示・返事を書く".into(), false),
             _ => ("タスクを選ぶと入力できます".into(), false),
         };
+        let target = match &self.mode {
+            Mode::Compose(item, _) => Some(item),
+            _ => self.picked(),
+        };
         let caption = if self.demo {
-            " エージェントへ（デモ） "
+            " エージェントへ（デモ） ".to_owned()
+        } else if self.agent_config.is_some() {
+            " エージェントへ（ローカルキュー） ".to_owned()
+        } else if let Some(item) = target {
+            // Without --agent-config the orchestrator forwards it at once.
+            format!(" エージェントへ（{}宛て） ", recipient(item))
         } else {
-            " エージェントへ（ローカルキュー） "
+            " エージェントへ ".to_owned()
         };
         f.render_widget(
             Paragraph::new(reply)
