@@ -15,6 +15,15 @@ CREATE INDEX message_for_item ON task_message(item_id,id);
 CREATE INDEX message_status ON task_message(item_id,role,run_id,read);
 ";
 
+/// v13: a user message can be handed to an agent outside a lazygtd run (for
+/// example a worker the orchestrator forwards it to). It then stops waiting
+/// for the next run.
+pub const V13: &str = "
+ALTER TABLE task_message ADD COLUMN delivered_to TEXT
+    CHECK(delivered_to IS NULL OR length(delivered_to) BETWEEN 1 AND 64);
+ALTER TABLE task_message ADD COLUMN delivered_at TEXT;
+";
+
 #[derive(Debug, Serialize)]
 pub struct Message {
     pub id: i64,
@@ -23,11 +32,13 @@ pub struct Message {
     pub run_id: Option<i64>,
     pub read: bool,
     pub written_at: String,
+    /// Who the message was handed to outside a run, if anyone.
+    pub delivered_to: Option<String>,
 }
 
 pub fn list(c: &Connection, id: i64) -> rusqlite::Result<Vec<Message>> {
     let mut stmt = c.prepare(
-        "SELECT id,role,body,run_id,read,written_at FROM
+        "SELECT id,role,body,run_id,read,written_at,delivered_to FROM
       (SELECT * FROM task_message WHERE item_id=? ORDER BY id DESC LIMIT 40) ORDER BY id",
     )?;
     stmt.query_map([id], |r| {
@@ -38,6 +49,7 @@ pub fn list(c: &Connection, id: i64) -> rusqlite::Result<Vec<Message>> {
             run_id: r.get(3)?,
             read: r.get(4)?,
             written_at: r.get(5)?,
+            delivered_to: r.get(6)?,
         })
     })?
     .collect()
@@ -71,10 +83,21 @@ pub fn reply(c: &Connection, id: i64, text: &str) -> rusqlite::Result<()> {
 
 pub fn claim(c: &Connection, id: i64, run: i64) -> rusqlite::Result<()> {
     c.execute(
-        "UPDATE task_message SET run_id=? WHERE item_id=? AND role='user' AND run_id IS NULL",
+        "UPDATE task_message SET run_id=? WHERE item_id=? AND role='user' AND run_id IS NULL
+         AND delivered_to IS NULL",
         params![run, id],
     )?;
     Ok(())
+}
+
+/// Mark the user's waiting messages up to `through` as handed to `to`.
+/// Returns how many were marked.
+pub fn deliver(c: &Connection, id: i64, through: i64, to: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE task_message SET delivered_to=?,delivered_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE item_id=? AND id<=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL",
+        params![to, id, through],
+    )
 }
 
 pub fn mark_read(c: &Connection, id: i64, through: i64) -> rusqlite::Result<()> {

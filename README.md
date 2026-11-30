@@ -108,11 +108,14 @@ SHA256SUMS, bundled notices and GitHub build provenance, not OS signatures. When
 
 ### Agent handoff (preview)
 
-GTD box, assignee and agent run are independent. In Next, `AI ·` marks an
-agent's task. In the TUI, `a` switches assignee and `i` saves directions without
-sending anything. Try `lazygtd --demo`, press `2`, select the AI task, then press
-`s`. Or press Enter and write a follow-up directly in the reply box. This uses a fake agent, returns the task to `2 次の行動`, and keeps it open
-for your review.
+GTD box, assignee and agent run are independent. `2 次の行動` lists only what
+you move next: a next action that waits for the agent (assigned to the agent, or
+one you just wrote to) shows under `4 連絡待ち` with `AI ·` until the agent
+replies or hands it back. In the TUI, `a` switches assignee and `i` saves
+directions without sending anything. Try `lazygtd --demo`, press `4`, select the
+AI task, then press `s`. Or press Enter and write a follow-up directly in the
+reply box. This uses a fake agent, returns the task to `2 次の行動`, and keeps
+it open for your review.
 
 For a real run, make a local JSON file, e.g. `agent.json`:
 
@@ -145,7 +148,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v11 databases use the same v12
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v12 databases use the same v13
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes
