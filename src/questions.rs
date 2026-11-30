@@ -29,6 +29,30 @@ CREATE INDEX local_question_pending ON local_question(hidden,deadline,id)
     WHERE answered_at IS NULL;
 ";
 
+/// v9: a question may name the run that asked it, so the answer can go back.
+/// An answer to a desk or worker question with a run is delivered by
+/// resuming that run's session: `delivery` is pending, sent or failed.
+pub const V9: &str = "
+ALTER TABLE local_question ADD COLUMN run_id INTEGER REFERENCES agent_run(id);
+ALTER TABLE local_question ADD COLUMN delivery TEXT CHECK(delivery IN ('pending','sent','failed'));
+ALTER TABLE local_question ADD COLUMN delivery_note TEXT;
+ALTER TABLE local_question ADD COLUMN delivery_run INTEGER REFERENCES agent_run(id);
+";
+
+/// The mark at the head of every delivered answer.
+pub const ANSWER_MARK: &str = "lazygtd からの答えです（承認ではありません）";
+
+/// Where an answer to a run's question stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Delivery {
+    pub question: i64,
+    pub item_id: i64,
+    pub run_id: i64,
+    pub state: String,
+    pub note: Option<String>,
+    pub delivery_run: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -79,6 +103,7 @@ pub struct Choice {
 pub struct Question {
     pub id: i64,
     pub item_id: Option<i64>,
+    pub run_id: Option<i64>,
     pub kind: Kind,
     pub title: String,
     pub body: String,
@@ -159,6 +184,7 @@ fn fixed_choices(kind: Kind) -> Option<Vec<Choice>> {
 
 struct Draft<'a> {
     item_id: Option<i64>,
+    run_id: Option<i64>,
     kind: Kind,
     title: &'a str,
     body: &'a str,
@@ -170,6 +196,8 @@ struct Draft<'a> {
 #[serde(deny_unknown_fields)]
 pub struct ImportQuestion {
     pub item_id: Option<i64>,
+    /// The running run that asks; it must belong to `item_id`.
+    pub run_id: Option<i64>,
     pub kind: Kind,
     pub title: String,
     pub body: String,
@@ -180,10 +208,18 @@ pub struct ImportQuestion {
 }
 
 pub fn register(c: &Connection, new: &ImportQuestion, now: i64) -> Result<i64> {
+    if let Some(run) = new.run_id {
+        let item = new
+            .item_id
+            .ok_or(Error::Invalid("run_id には item_id が要ります"))?;
+        crate::store::require_running(c, item, run)
+            .map_err(|_| Error::Invalid("run_id がこの項目の動いている実行ではありません"))?;
+    }
     insert(
         c,
         Draft {
             item_id: new.item_id,
+            run_id: new.run_id,
             kind: new.kind,
             title: &new.title,
             body: &new.body,
@@ -205,6 +241,7 @@ fn safe_text(value: &str, max: usize, multiline: bool) -> bool {
 fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
     let Draft {
         item_id,
+        run_id,
         kind,
         title,
         body,
@@ -233,8 +270,8 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
     let choices =
         serde_json::to_string(&choices).map_err(|_| Error::Invalid("選択肢を保存できません"))?;
     c.execute(
-        "INSERT INTO local_question(item_id,kind,title,body,choices,hidden,created_at,deadline)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO local_question(item_id,kind,title,body,choices,hidden,created_at,deadline,run_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
             item_id,
             kind.key(),
@@ -243,7 +280,8 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
             choices,
             hidden,
             now,
-            deadline
+            deadline,
+            run_id
         ],
     )?;
     Ok(c.last_insert_rowid())
@@ -251,7 +289,7 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
 
 pub fn list(c: &Connection, now: i64) -> Result<Vec<Question>> {
     let mut statement = c.prepare(
-        "SELECT id,item_id,kind,title,body,choices,created_at,deadline
+        "SELECT id,item_id,kind,title,body,choices,created_at,deadline,run_id
          FROM local_question WHERE hidden=0 AND answered_at IS NULL
          AND (deadline IS NULL OR deadline>?1)
          ORDER BY deadline IS NULL, deadline, id",
@@ -267,6 +305,7 @@ pub fn list(c: &Connection, now: i64) -> Result<Vec<Question>> {
         Ok(Question {
             id: row.get(0)?,
             item_id: row.get(1)?,
+            run_id: row.get(8)?,
             kind,
             title: row.get(3)?,
             body: row.get(4)?,
@@ -324,7 +363,8 @@ pub fn answer(c: &Connection, id: i64, response: Answer<'_>, now: i64) -> Result
         _ => return Err(Error::Invalid("この問いにはその方法で回答できません")),
     };
     let updated = c.execute(
-        "UPDATE local_question SET answer_option=?1,answer_text=?2,answered_at=?3
+        "UPDATE local_question SET answer_option=?1,answer_text=?2,answered_at=?3,
+             delivery=CASE WHEN run_id IS NOT NULL AND kind IN ('desk','worker') THEN 'pending' END
          WHERE id=?4 AND hidden=0 AND answered_at IS NULL
          AND (deadline IS NULL OR deadline>?3)",
         params![option, note, now, id],
@@ -332,6 +372,102 @@ pub fn answer(c: &Connection, id: i64, response: Answer<'_>, now: i64) -> Result
     if updated != 1 {
         return Err(Error::Answered);
     }
+    Ok(())
+}
+
+const DELIVERY: &str = "SELECT id,item_id,run_id,delivery,delivery_note,delivery_run
+    FROM local_question WHERE delivery IS NOT NULL";
+
+fn delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
+    Ok(Delivery {
+        question: row.get(0)?,
+        item_id: row.get(1)?,
+        run_id: row.get(2)?,
+        state: row.get(3)?,
+        note: row.get(4)?,
+        delivery_run: row.get(5)?,
+    })
+}
+
+pub fn delivery(c: &Connection, question: i64) -> Result<Option<Delivery>> {
+    Ok(
+        c.query_row(&format!("{DELIVERY} AND id=?1"), [question], delivery_row)
+            .optional()?,
+    )
+}
+
+pub fn deliveries(c: &Connection, item: i64) -> Result<Vec<Delivery>> {
+    let mut statement = c.prepare(&format!("{DELIVERY} AND item_id=?1 ORDER BY id"))?;
+    Ok(statement
+        .query_map([item], delivery_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Pending answers whose run stopped and whose item has no running run.
+pub fn ready(c: &Connection) -> Result<Vec<i64>> {
+    let mut statement = c.prepare(
+        "SELECT q.id FROM local_question q WHERE q.delivery='pending' AND q.delivery_run IS NULL
+         AND NOT EXISTS(SELECT 1 FROM agent_run r WHERE r.item_id=q.item_id AND r.state='running')
+         ORDER BY q.id",
+    )?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The text sent to the agent: the mark, then the chosen option or the text.
+pub fn answer_message(c: &Connection, question: i64) -> Result<String> {
+    let (kind, title, choices, option, text): (String, String, String, Option<u8>, Option<String>) =
+        c.query_row(
+            "SELECT kind,title,choices,answer_option,answer_text FROM local_question
+             WHERE id=?1 AND answered_at IS NOT NULL",
+            [question],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(Error::Unavailable)?;
+    if !matches!(kind.as_str(), "desk" | "worker") {
+        return Err(Error::Invalid(
+            "承認と許可の問いの答えは、エージェントに送りません",
+        ));
+    }
+    let answer = match (option, text) {
+        (_, Some(text)) => text,
+        (Some(option), None) => {
+            let choices: Vec<Choice> =
+                serde_json::from_str(&choices).map_err(|_| Error::Invalid("選択肢を読めません"))?;
+            let label = choices
+                .iter()
+                .find(|choice| choice.id == option)
+                .map(|choice| choice.label.as_str())
+                .ok_or(Error::Invalid("選んだ選択肢がありません"))?;
+            format!("{option}. {label}")
+        }
+        (None, None) => return Err(Error::Unavailable),
+    };
+    Ok(format!("{ANSWER_MARK}\n\n問い: {title}\n答え: {answer}"))
+}
+
+pub fn set_delivery(
+    c: &Connection,
+    question: i64,
+    state: &str,
+    note: Option<&str>,
+    run: Option<i64>,
+) -> Result<()> {
+    c.execute(
+        "UPDATE local_question SET delivery=?2,delivery_note=?3,delivery_run=?4
+         WHERE id=?1 AND delivery IS NOT NULL",
+        params![question, state, note, run],
+    )?;
     Ok(())
 }
 
@@ -374,6 +510,7 @@ pub fn seed_demo(c: &Connection, now: i64) -> Result<()> {
             c,
             Draft {
                 item_id: None,
+                run_id: None,
                 kind,
                 title,
                 body,
@@ -393,7 +530,12 @@ mod tests {
     fn cx() -> Connection {
         let cx = Connection::open_in_memory().unwrap();
         cx.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; CREATE TABLE item(id INTEGER PRIMARY KEY);").unwrap();
+        cx.execute_batch(
+            "CREATE TABLE agent_run(id INTEGER PRIMARY KEY, item_id INTEGER, state TEXT);",
+        )
+        .unwrap();
         cx.execute_batch(SCHEMA).unwrap();
+        cx.execute_batch(V9).unwrap();
         cx
     }
 
@@ -453,6 +595,7 @@ mod tests {
             &c,
             Draft {
                 item_id: None,
+                run_id: None,
                 kind: Kind::Approval,
                 title: "非表示",
                 body: "非表示",
@@ -481,9 +624,10 @@ mod tests {
             std::process::id()
         ));
         let cx = Connection::open(&path).unwrap();
-        cx.execute_batch("CREATE TABLE item(id INTEGER PRIMARY KEY);")
+        cx.execute_batch("CREATE TABLE item(id INTEGER PRIMARY KEY); CREATE TABLE agent_run(id INTEGER PRIMARY KEY);")
             .unwrap();
         cx.execute_batch(SCHEMA).unwrap();
+        cx.execute_batch(V9).unwrap();
         seed_demo(&cx, 100).unwrap();
         let id = list(&cx, 110).unwrap()[0].id;
         let barrier = Arc::new(Barrier::new(2));
@@ -549,5 +693,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved, (3, "判断材料が足りません".into()));
+    }
+
+    #[test]
+    fn answers_to_a_run_are_marked_and_only_desk_and_worker_are_delivered() {
+        let c = cx();
+        c.execute_batch("INSERT INTO item VALUES(1); INSERT INTO agent_run VALUES(5,1,'running');")
+            .unwrap();
+        let ask = |kind: Kind| {
+            register(
+                &c,
+                &ImportQuestion {
+                    item_id: Some(1),
+                    run_id: Some(5),
+                    kind,
+                    title: "Synthetic question".into(),
+                    body: "Synthetic body".into(),
+                    choices: vec![choice(1, "Keep going", true)],
+                    hidden: false,
+                },
+                10,
+            )
+            .unwrap()
+        };
+        let (worker, desk, approval) = (ask(Kind::Worker), ask(Kind::Desk), ask(Kind::Approval));
+        answer(&c, worker, Answer::Choice(1), 11).unwrap();
+        answer(&c, desk, Answer::Text("Use the second file"), 11).unwrap();
+        answer(&c, approval, Answer::Choice(1), 11).unwrap();
+        let message = answer_message(&c, worker).unwrap();
+        assert!(message.starts_with(ANSWER_MARK));
+        assert!(message.ends_with("答え: 1. Keep going"));
+        assert!(
+            answer_message(&c, desk)
+                .unwrap()
+                .ends_with("答え: Use the second file")
+        );
+        assert!(answer_message(&c, approval).is_err());
+        assert!(delivery(&c, approval).unwrap().is_none());
+        assert_eq!(
+            deliveries(&c, 1)
+                .unwrap()
+                .iter()
+                .map(|d| d.question)
+                .collect::<Vec<_>>(),
+            [worker, desk]
+        );
+        // The asking run is still running, so nothing is ready yet.
+        assert!(ready(&c).unwrap().is_empty());
+        c.execute("UPDATE agent_run SET state='review'", [])
+            .unwrap();
+        assert_eq!(ready(&c).unwrap(), [worker, desk]);
     }
 }

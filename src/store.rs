@@ -118,6 +118,11 @@ pub trait Store {
     fn send_message(&mut self, id: i64, rev: i64, text: &str, actor: &str) -> Result<Item>;
     /// An agent's unread reply outside any run.
     fn reply(&mut self, id: i64, rev: i64, text: &str, actor: &str) -> Result<Item>;
+    /// A running agent's unread report, bound to its run. Refused unless the
+    /// run is the item's running run.
+    fn report(&mut self, id: i64, run: i64, text: &str, actor: &str) -> Result<Item>;
+    /// The database file, passed to agents so they can call the CLI back.
+    fn db_path(&self) -> Option<std::path::PathBuf>;
     fn mark_read(&mut self, id: i64, through: i64) -> Result<()>;
     fn agent_prompt(&self, id: i64) -> Result<String>;
     fn run_input(&self, run: i64) -> Result<String>;
@@ -189,6 +194,27 @@ pub trait Store {
         max_parallel: usize,
     ) -> Result<(i64, String)>;
     fn bind_background(&mut self, run: i64, handle: &str) -> Result<()>;
+    /// Start a run whose whole input is the answer to `question`, resuming
+    /// the asking run's session. `max_parallel` is set for a background run.
+    fn start_answer_run(
+        &mut self,
+        question: i64,
+        provider: &str,
+        scope: Option<crate::sessions::Request<'_>>,
+        max_parallel: Option<usize>,
+    ) -> Result<(i64, Option<String>)>;
+    /// Provider, workspace and confirmed native session of a finished run.
+    fn run_session(&self, run: i64) -> Result<Option<(String, String, Option<String>)>>;
+    fn delivery(&self, question: i64) -> Result<Option<questions::Delivery>>;
+    fn deliveries(&self, item: i64) -> Result<Vec<questions::Delivery>>;
+    fn ready_deliveries(&self) -> Result<Vec<i64>>;
+    fn set_delivery(
+        &mut self,
+        question: i64,
+        state: &str,
+        note: Option<&str>,
+        run: Option<i64>,
+    ) -> Result<()>;
     fn background_runs(&self) -> Result<Vec<crate::background::Run>>;
     fn background_run(&self, id: i64, run: i64) -> Result<Option<crate::background::Run>>;
     fn mark_cleaned(&mut self, run: i64) -> Result<()>;
@@ -574,7 +600,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=8) => {}
+            (APP_ID, 1..=9) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -602,7 +628,10 @@ impl Sqlite {
         }
         if ver < 8 {
             tx.execute_batch(crate::background::SCHEMA)?;
-            tx.pragma_update(None, "user_version", 8)?;
+        }
+        if ver < 9 {
+            tx.execute_batch(questions::V9)?;
+            tx.pragma_update(None, "user_version", 9)?;
         }
         tx.commit()?;
         if file {
@@ -787,6 +816,28 @@ fn require_idle(tx: &Connection, id: i64) -> Result<()> {
         |r| r.get::<_, bool>(0),
     )? {
         return Err(StoreError::Invalid("an agent run is active for this task"));
+    }
+    Ok(())
+}
+
+fn question_error(e: questions::Error) -> StoreError {
+    match e {
+        questions::Error::Sql(e) => StoreError::Sql(e),
+        questions::Error::Invalid(message) => StoreError::Invalid(message),
+        _ => StoreError::Invalid("the question is not answered or not available"),
+    }
+}
+
+/// The run must be the item's running run.
+pub(crate) fn require_running(c: &Connection, id: i64, run: i64) -> Result<()> {
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_run WHERE id=? AND item_id=? AND state='running')",
+        params![run, id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::Invalid(
+            "run is not the running run of this item",
+        ));
     }
     Ok(())
 }
@@ -1120,6 +1171,32 @@ impl Store for Sqlite {
         tx.commit()?;
         Ok(item)
     }
+    fn report(&mut self, id: i64, run: i64, text: &str, actor: &str) -> Result<Item> {
+        let text = checked_body(text.trim())?;
+        if text.is_empty() {
+            return Err(StoreError::Invalid("report must not be empty"));
+        }
+        let actor = self::actor(actor)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        show(&tx, id)?;
+        require_running(&tx, id, run)?;
+        talk::agent(&tx, id, run, &text)?;
+        tx.execute("UPDATE item SET revision=revision+1 WHERE id=?", [id])?;
+        let item = show(&tx, id)?;
+        record(&tx, &item, "reply", actor)?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    fn db_path(&self) -> Option<std::path::PathBuf> {
+        self.0
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     fn mark_read(&mut self, id: i64, through: i64) -> Result<()> {
         Ok(talk::mark_read(&self.0, id, through)?)
     }
@@ -1340,6 +1417,94 @@ impl Store for Sqlite {
         crate::background::bind(&self.0, run, handle)
     }
 
+    fn start_answer_run(
+        &mut self,
+        question: i64,
+        provider: &str,
+        scope: Option<crate::sessions::Request<'_>>,
+        max_parallel: Option<usize>,
+    ) -> Result<(i64, Option<String>)> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let delivery = questions::delivery(&tx, question)
+            .map_err(question_error)?
+            .ok_or(StoreError::Invalid(
+                "this question has no answer to deliver",
+            ))?;
+        if delivery.state == "sent" {
+            return Err(StoreError::Invalid("this answer was already delivered"));
+        }
+        let text = questions::answer_message(&tx, question).map_err(question_error)?;
+        let item = show(&tx, delivery.item_id)?;
+        open_item(&item)?;
+        require_idle(&tx, item.id)?;
+        if let Some(max) = max_parallel
+            && crate::background::count_running(&tx)? >= max
+        {
+            return Err(StoreError::Invalid(
+                "max_parallel runs are already running; wait for one to finish",
+            ));
+        }
+        tx.execute("INSERT INTO agent_run(item_id,item_revision,provider,input,state) VALUES(?,?,?,?,'running')",
+            params![item.id, item.revision, provider, text])?;
+        let run = tx.last_insert_rowid();
+        if let Some(scope) = scope {
+            crate::sessions::reserve(&tx, run, item.id, provider, scope)?;
+        }
+        tx.execute(
+            "INSERT INTO task_message(item_id,role,body,run_id,read) VALUES(?,'user',?,?,1)",
+            params![item.id, text, run],
+        )?;
+        tx.execute(
+            "UPDATE item SET revision=revision+1,details=json_remove(details,'$.agent_review') WHERE id=?",
+            [item.id],
+        )?;
+        let item = show(&tx, item.id)?;
+        record(&tx, &item, "message", "system:answer")?;
+        let name = max_parallel
+            .map(|_| crate::background::reserve(&tx, run, item.id))
+            .transpose()?;
+        questions::set_delivery(&tx, question, "pending", None, Some(run))
+            .map_err(question_error)?;
+        tx.commit()?;
+        Ok((run, name))
+    }
+
+    fn run_session(&self, run: i64) -> Result<Option<(String, String, Option<String>)>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT a.provider,s.workspace,s.native_session FROM agent_run a
+                 JOIN agent_session_run s ON s.run_id=a.id WHERE a.id=? AND a.state<>'running'",
+                [run],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    fn delivery(&self, question: i64) -> Result<Option<questions::Delivery>> {
+        questions::delivery(&self.0, question).map_err(question_error)
+    }
+
+    fn deliveries(&self, item: i64) -> Result<Vec<questions::Delivery>> {
+        questions::deliveries(&self.0, item).map_err(question_error)
+    }
+
+    fn ready_deliveries(&self) -> Result<Vec<i64>> {
+        questions::ready(&self.0).map_err(question_error)
+    }
+
+    fn set_delivery(
+        &mut self,
+        question: i64,
+        state: &str,
+        note: Option<&str>,
+        run: Option<i64>,
+    ) -> Result<()> {
+        questions::set_delivery(&self.0, question, state, note, run).map_err(question_error)
+    }
+
     fn background_runs(&self) -> Result<Vec<crate::background::Run>> {
         crate::background::running(&self.0)
     }
@@ -1419,7 +1584,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch("DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
+        old.0.execute_batch("ALTER TABLE local_question DROP COLUMN delivery_run; ALTER TABLE local_question DROP COLUMN delivery_note; ALTER TABLE local_question DROP COLUMN delivery; ALTER TABLE local_question DROP COLUMN run_id; DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1583,7 +1748,8 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "DROP TABLE agent_background;
+                "ALTER TABLE local_question DROP COLUMN delivery_run; ALTER TABLE local_question DROP COLUMN delivery_note; ALTER TABLE local_question DROP COLUMN delivery; ALTER TABLE local_question DROP COLUMN run_id;
+                 DROP TABLE agent_background;
                  ALTER TABLE item DROP COLUMN archived;
                  ALTER TABLE event RENAME TO event_v7;
                  {}
