@@ -1838,3 +1838,65 @@ fn progress_reads_the_background_session_task_list() {
     assert_eq!(read["progress"]["steps"][1]["status"], "in_progress");
     assert_eq!(read["progress"]["steps"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn messages_pass_the_turn_and_are_marked_delivered_outside_a_run() {
+    let t = Temp::new();
+    let item = json(t.run(&db(&["add", "bound to a worker", "--box", "next"])));
+    let id = item["id"].as_i64().unwrap().to_string();
+    json(t.run(&db(&[
+        "instruct",
+        &id,
+        "1",
+        "worker: impl-x",
+        "--by",
+        "orchestrator",
+    ])));
+    let sent = json(t.run(&db(&["message", &id, "2", "please also check the docs"])));
+    assert_eq!(sent["pending_message"], true);
+    assert_eq!(sent["agent_turn"], true);
+
+    let shown = json(t.run(&db(&["show", &id, "--with", "conversation"])));
+    let through = shown["conversation"][0]["id"].as_i64().unwrap().to_string();
+    assert_eq!(shown["conversation"][0]["delivered_to"], Value::Null);
+    let delivered = json(t.run(&db(&[
+        "message-delivered",
+        &id,
+        &through,
+        "impl-x",
+        "--by",
+        "orchestrator",
+    ])));
+    assert_eq!(delivered["pending_message"], false);
+    // Delivery does not hand the turn back; the agent still owes a reply.
+    assert_eq!(delivered["agent_turn"], true);
+    assert_eq!(delivered["revision"], 3);
+    let shown = json(t.run(&db(&["show", &id, "--with", "conversation"])));
+    assert_eq!(shown["conversation"][0]["delivered_to"], "impl-x");
+    fails(
+        t.run(&db(&["message-delivered", &id, &through, ""])),
+        "recipient",
+    );
+    fails(
+        t.run(&db(&["message-delivered", "99", "1", "impl-x"])),
+        "99",
+    );
+
+    // A handback gives the turn back; so does an agent's reply.
+    let back = json(t.run(&db(&[
+        "handback",
+        &id,
+        "3",
+        "choose a name",
+        "--by",
+        "impl-x",
+    ])));
+    assert_eq!(back["agent_turn"], false);
+    let again = json(t.run(&db(&["message", &id, "4", "call it turn-flow"])));
+    assert_eq!(again["agent_turn"], true);
+    let replied = json(t.run(&db(&[
+        "reply", &id, "5", "--as", "agent", "done", "--by", "impl-x",
+    ])));
+    assert_eq!(replied["agent_turn"], false);
+    assert_eq!(replied["pending_message"], true);
+}

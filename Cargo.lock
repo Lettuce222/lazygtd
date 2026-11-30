@@ -484,6 +484,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "unicode-width",
  "ureq",
  "zip",
 ]

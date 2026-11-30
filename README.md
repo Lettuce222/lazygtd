@@ -54,7 +54,10 @@ and ordinary data commands run without an update check.
   27 rows. `1`–`6`, `h`/`l` or Tab/Shift+Tab select a box; `j`/`k`
   select a row (wrapping at the ends); `c` opens an Inbox draft: first line title,
   following lines body. Ctrl+J or Shift+Enter inserts a line (if the terminal
-  distinguishes it); Enter saves. `e` edits the body, `/` filters the current
+  distinguishes it); Enter saves. In every input field the cursor is shown and
+  emacs-style keys edit at it: Ctrl+B/F or Left/Right move, Ctrl+A/E or
+  Home/End go to the line ends, Ctrl+P/N or Up/Down change lines, Ctrl+H/D
+  delete, Ctrl+K/U delete to the line ends, Ctrl+W deletes a word. `e` edits the body, `/` filters the current
   box by title/body, and Ctrl+D/U or Page Down/Up scrolls the detail.
   `f` then a number moves the task; `x`
   marks it done; `r` reloads; `?` shows help; `q` closes help or quits.
@@ -67,6 +70,9 @@ and ordinary data commands run without an update check.
   Finished items are available from the CLI, not shown in active TUI boxes.
   `Enter` focuses the instruction/reply box, `p` manages project steps, `t`
   edits planning fields, `!` opens questions, and `o` shows artifacts.
+  Waiting questions sit at the top of Next Actions, one row each, with the key
+  that opens them and the item they are about (`! で答える: #12 題名「問い」`;
+  later ones say how many `j` to press after `!`).
   See the [Japanese demo walkthrough](docs/spec-progress.md).
 
 ```text
@@ -105,11 +111,14 @@ SHA256SUMS, bundled notices and GitHub build provenance, not OS signatures. When
 
 ### Agent handoff (preview)
 
-GTD box, assignee and agent run are independent. In Next, `AI ·` marks an
-agent's task. In the TUI, `a` switches assignee and `i` saves directions without
-sending anything. Try `lazygtd --demo`, press `2`, select the AI task, then press
-`s`. Or press Enter and write a follow-up directly in the reply box. This uses a fake agent, returns the task to `2 次の行動`, and keeps it open
-for your review.
+GTD box, assignee and agent run are independent. `2 次の行動` lists only what
+you move next: a next action that waits for the agent (assigned to the agent, or
+one you just wrote to) shows under `4 連絡待ち` with `AI ·` until the agent
+replies or hands it back. In the TUI, `a` switches assignee and `i` saves
+directions without sending anything. Try `lazygtd --demo`, press `4`, select the
+AI task, then press `s`. Or press Enter and write a follow-up directly in the
+reply box. This uses a fake agent, returns the task to `2 次の行動`, and keeps
+it open for your review.
 
 For a real run, make a local JSON file, e.g. `agent.json`:
 
@@ -142,7 +151,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v12 databases use the same v13
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v13 databases use the same v14
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes

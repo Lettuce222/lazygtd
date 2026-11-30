@@ -105,7 +105,24 @@ lazygtd reply 12 11 --as agent --body-file report.md --by researcher
   ユーザーが読むと既読になる。
 - 次にその項目を lazygtd から実行するとき、この返事は「これまでの会話」としてプロンプトに入る。
 - `message ID REV TEXT` はユーザーからの指示で、次の実行に渡す待ちの行に入る。エージェントの返事には使わない。
+  TUI の「エージェントへ」も同じ。書くと手番がエージェントに移り（`agent_turn` が true）、項目は「次の行動」から
+  「連絡待ち」に移る。`reply`・`agent-report`・`handback`・実行の終わりで手番がユーザーに戻り、「次の行動」にまた出る。
+- 返事は、`agent_turn` が false の項目でも、未読があれば「次の行動」に戻す。
 - `reply` は、実行が動いている項目には書けない。動いている実行からは、下の `agent-report` を使う。
+
+## 実行の外で届けた指示を記録する
+
+```sh
+lazygtd message-delivered 12 31 impl-x --by orchestrator
+```
+
+- `message-delivered ID THROUGH TO` は、会話の ID が THROUGH までの、まだ実行に渡していないユーザーの指示を、
+  lazygtd の実行の外で TO（worker の名前など、1〜64 文字）に届けたと記録する。窓口が「エージェントへ」の入力を
+  worker に渡したあとに使う。
+- 記録した指示は待ちの行から外れ、`pending_message` が false になり、TUI の（未送信）が「（TO に届けた）」になる。
+  次に lazygtd から実行するときは、新しい指示ではなく「これまでの会話」としてプロンプトに入る。
+- 手番（`agent_turn`）は変えない。エージェントが返事か handback をするまで、項目は「連絡待ち」のまま。
+- revision を取らず、上げない（既読にするのと同じ扱い）。event も残さない。結果の項目を JSON で出す。
 
 ## あなたの番を戻す
 
@@ -115,8 +132,9 @@ lazygtd handback-done 12 15
 ```
 
 - `handback ID REV (TEXT | - | --body-file PATH)` は、エージェントがユーザーに戻す行動を、返事とは別に
-  planning の `your_turn` に書く。項目は「次の行動」に「あなたの番」の印付きで出て、詳細の先頭に出る。
-  実行が動いている項目にも書ける（ほかの planning の欄は書けない）。actor は既定で `agent`。
+  planning の `your_turn` に書く。項目は「次の行動」に出て、詳細の先頭に「あなたの番」として出る。
+  手番もユーザーに戻す（`agent_turn` を false にする）。
+  実行が動いている項目にも書ける（ほかの planning の欄は書けない）。`--by` を省いたときの actor は `agent`。
 - 済んだら、TUI の `m` か `handback-done ID REV` で消す。event は kind `plan-meta`。
 
 ## 成果物のフォルダ
@@ -142,7 +160,7 @@ lazygtd --db "$LAZYGTD_DB" agent-report "$LAZYGTD_ITEM" --run "$LAZYGTD_RUN" --b
 
 - `agent-report ID --run RUN (TEXT | - | --body-file PATH)` は、実行に結んだ agent の返事（未読）として会話に入る。
   revision は要らない。RUN がその項目の動いている実行でなければ断る（終わった実行、ほかの項目の実行も）。
-  event は kind `reply`、actor は既定で `agent`（`--by NAME` で `agent:NAME`）。
+  event は kind `reply`、actor は `agent`（`--by NAME` で `agent:NAME`）。
 - `question-import JSON` の JSON に `run_id` を書くと、問いがその実行に結ばれる。`item_id` が要り、
   RUN がその項目の動いている実行でなければ断る。`questions` の一覧に `run_id` が出る。
 - バックグラウンドの実行（[background-runs.md](background-runs.md)）でも、環境変数は `claude --bg` に渡す。
@@ -185,7 +203,7 @@ lazygtd からの答えです（承認ではありません）
     "follow_up": "2026-12-01", "who": "レビュアー", "then": null, "watch": null,
     "outcome": null, "short": null, "links": [], "source": "https://example.invalid/pr/1", "workspace": null, "your_turn": null
   },
-  "project_id": null, "agent_review": false, "agent_active": false
+  "project_id": null, "agent_review": false, "agent_active": false, "agent_turn": false
 }
 ```
 
@@ -198,8 +216,9 @@ lazygtd からの答えです（承認ではありません）
 | `unread_reply` | ユーザーが読んでいないエージェントの返事がある |
 | `project_id` | ステップなら属するプロジェクトの ID |
 | `agent_review` / `agent_active` | 実行の結果がレビュー待ち / 実行中（実行中の項目は書き換えられない） |
+| `agent_turn` | ユーザーが指示を書き、エージェントの返事か handback を待っている（TUI では「次の行動」に出さず「連絡待ち」に出す） |
 
-`show --with` の `conversation` の要素は `{"id", "role": "user"|"agent", "body", "run_id", "read", "written_at"}`、
+`show --with` の `conversation` の要素は `{"id", "role": "user"|"agent", "body", "run_id", "read", "written_at", "delivered_to"}`（`delivered_to` は `message-delivered` で記録した届け先）、
 `steps` の要素は `{"id", "revision", "title", "state"}` で、`state` は `next` `waiting` `planned` `review` `done` `archived` など。
 
 ## 履歴
@@ -207,4 +226,4 @@ lazygtd からの答えです（承認ではありません）
 どの書き込みも event の表に 1 行を残す（kind は `add` `move` `done` `archive` `reopen` `retitle` `edit-body`
 `assign` `instruct` `message` `reply` `plan-meta` `step-attach` `step-detach` `step-reorder`）。
 ステップの繰り上げなどの規則による変更は、actor `system:planning` で残る。
-DB の版は v13。v1〜v12 の DB は開いたときに移行し、古いアプリでは開けなくなる。
+DB の版は v14（v13 で発言の届け先、v14 で問いの action を足した）。v1〜v13 の DB は開いたときに移行し、古いアプリでは開けなくなる。

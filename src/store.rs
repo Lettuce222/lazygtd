@@ -7,7 +7,7 @@ use serde::Serialize;
 /// Columns read by [`row`]; keep the order in sync with it.
 macro_rules! select_item {
     () => {
-        "SELECT id,revision,title,box_id,done,assignee,instructions,coalesce(json_extract(details,'$.body'),''), EXISTS(SELECT 1 FROM task_message m WHERE m.item_id=item.id AND m.role='user' AND m.run_id IS NULL), EXISTS(SELECT 1 FROM task_message m WHERE m.item_id=item.id AND m.role='agent' AND m.read=0), coalesce(json_extract(details,'$.planning'),'{}'), (SELECT project_id FROM project_step s WHERE s.step_id=item.id), coalesce(json_extract(details,'$.agent_review'),0), EXISTS(SELECT 1 FROM agent_run r WHERE r.item_id=item.id AND r.state='running'), archived FROM item"
+        "SELECT id,revision,title,box_id,done,assignee,instructions,coalesce(json_extract(details,'$.body'),''), EXISTS(SELECT 1 FROM task_message m WHERE m.item_id=item.id AND m.role='user' AND m.run_id IS NULL AND m.delivered_to IS NULL), EXISTS(SELECT 1 FROM task_message m WHERE m.item_id=item.id AND m.role='agent' AND m.read=0), coalesce(json_extract(details,'$.planning'),'{}'), (SELECT project_id FROM project_step s WHERE s.step_id=item.id), coalesce(json_extract(details,'$.agent_review'),0), EXISTS(SELECT 1 FROM agent_run r WHERE r.item_id=item.id AND r.state='running'), archived, coalesce(json_extract(details,'$.agent_turn'),0) FROM item"
     };
 }
 
@@ -39,6 +39,8 @@ pub struct Item {
     pub project_id: Option<i64>,
     pub agent_review: bool,
     pub agent_active: bool,
+    /// The user has written to the agent and waits for its reply or handback.
+    pub agent_turn: bool,
 }
 
 #[derive(Debug)]
@@ -124,6 +126,9 @@ pub trait Store {
     /// The database file, passed to agents so they can call the CLI back.
     fn db_path(&self) -> Option<std::path::PathBuf>;
     fn mark_read(&mut self, id: i64, through: i64) -> Result<()>;
+    /// Mark the user's waiting messages up to `through` as handed to `to`
+    /// outside a lazygtd run, so they stop showing as unsent.
+    fn deliver(&mut self, id: i64, through: i64, to: &str) -> Result<usize>;
     fn agent_prompt(&self, id: i64) -> Result<String>;
     fn run_input(&self, run: i64) -> Result<String>;
     fn calendar_action(&mut self, id: i64, rev: i64, actor: &str) -> Result<Item>;
@@ -629,7 +634,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=13) => {}
+            (APP_ID, 1..=14) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -671,8 +676,12 @@ impl Sqlite {
             tx.execute_batch(crate::background::V12)?;
         }
         if ver < 13 {
-            tx.execute_batch(questions::V13)?;
+            tx.execute_batch(talk::V13)?;
             tx.pragma_update(None, "user_version", 13)?;
+        }
+        if ver < 14 {
+            tx.execute_batch(questions::V14)?;
+            tx.pragma_update(None, "user_version", 14)?;
         }
         tx.commit()?;
         if file {
@@ -790,6 +799,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         project_id: r.get(11)?,
         agent_review: r.get(12)?,
         agent_active: r.get(13)?,
+        agent_turn: r.get(15)?,
     })
 }
 
@@ -937,7 +947,7 @@ fn agent_prompt(c: &Connection, item: &Item) -> Result<String> {
     if !item.pending_message {
         return Ok(format!("Task: {}\n\n{}", item.title, item.instructions));
     }
-    let mut q=c.prepare("SELECT body FROM task_message WHERE item_id=? AND role='user' AND run_id IS NULL ORDER BY id")?;
+    let mut q=c.prepare("SELECT body FROM task_message WHERE item_id=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL ORDER BY id")?;
     let mut prompt = format!("Task: {}\n\n{}", item.title, item.instructions);
     if !item.body.is_empty() {
         prompt.push_str(&format!("\n\nTask notes (context):\n{}", item.body));
@@ -948,7 +958,7 @@ fn agent_prompt(c: &Connection, item: &Item) -> Result<String> {
         .into_iter()
         .rev()
         // Claimed instructions and every agent reply; queued instructions follow below.
-        .filter(|m| m.run_id.is_some() || m.role == "agent")
+        .filter(|m| m.run_id.is_some() || m.delivered_to.is_some() || m.role == "agent")
     {
         if m.body.len() > budget {
             break;
@@ -1105,7 +1115,7 @@ impl Store for Sqlite {
             }
         }
         tx.execute(
-            "UPDATE item SET done=0, archived=0, revision=revision+1 WHERE id=?",
+            "UPDATE item SET done=0, archived=0, revision=revision+1,details=json_remove(details,'$.agent_turn') WHERE id=?",
             [id],
         )?;
         let item = show(&tx, id)?;
@@ -1182,14 +1192,18 @@ impl Store for Sqlite {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         current(&tx, id, rev)?;
-        let size:i64=tx.query_row("SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM task_message WHERE item_id=? AND role='user' AND run_id IS NULL",[id],|r|r.get(0))?;
+        let size:i64=tx.query_row("SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM task_message WHERE item_id=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL",[id],|r|r.get(0))?;
         if size + text.len() as i64 > 20_000 {
             return Err(StoreError::Invalid(
                 "too much queued text; run the pending instructions first",
             ));
         }
         talk::user(&tx, id, &text)?;
-        tx.execute("UPDATE item SET revision=revision+1 WHERE id=?", [id])?;
+        // The user has spoken; the agent moves next until it replies or hands back.
+        tx.execute(
+            "UPDATE item SET revision=revision+1,details=json_set(details,'$.agent_turn',json('true')) WHERE id=?",
+            [id],
+        )?;
         let item = show(&tx, id)?;
         record(&tx, &item, "message", actor)?;
         tx.commit()?;
@@ -1206,7 +1220,7 @@ impl Store for Sqlite {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         current(&tx, id, rev)?;
         talk::reply(&tx, id, &text)?;
-        tx.execute("UPDATE item SET revision=revision+1 WHERE id=?", [id])?;
+        tx.execute("UPDATE item SET revision=revision+1,details=json_remove(details,'$.agent_turn') WHERE id=?", [id])?;
         let item = show(&tx, id)?;
         record(&tx, &item, "reply", actor)?;
         tx.commit()?;
@@ -1224,7 +1238,7 @@ impl Store for Sqlite {
         show(&tx, id)?;
         require_running(&tx, id, run)?;
         talk::agent(&tx, id, run, &text)?;
-        tx.execute("UPDATE item SET revision=revision+1 WHERE id=?", [id])?;
+        tx.execute("UPDATE item SET revision=revision+1,details=json_remove(details,'$.agent_turn') WHERE id=?", [id])?;
         let item = show(&tx, id)?;
         record(&tx, &item, "reply", actor)?;
         tx.commit()?;
@@ -1240,6 +1254,16 @@ impl Store for Sqlite {
 
     fn mark_read(&mut self, id: i64, through: i64) -> Result<()> {
         Ok(talk::mark_read(&self.0, id, through)?)
+    }
+    fn deliver(&mut self, id: i64, through: i64, to: &str) -> Result<usize> {
+        let to = validate(to, 64, "recipient must be 1–64 characters without controls")?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        show(&tx, id)?;
+        let marked = talk::deliver(&tx, id, through, to)?;
+        tx.commit()?;
+        Ok(marked)
     }
     fn agent_prompt(&self, id: i64) -> Result<String> {
         agent_prompt(&self.0, &show(&self.0, id)?)
@@ -1310,6 +1334,13 @@ impl Store for Sqlite {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         planning::change_meta(&tx, id, rev, field, value)?;
+        if field == planning::PlanField::YourTurn && !value.trim().is_empty() {
+            // A handback gives the turn back to the user.
+            tx.execute(
+                "UPDATE item SET details=json_remove(details,'$.agent_turn') WHERE id=?",
+                [id],
+            )?;
+        }
         audit(&tx, id, rev, "plan-meta", actor)?;
         let item = show(&tx, id)?;
         tx.commit()?;
@@ -1645,7 +1676,7 @@ impl Store for Sqlite {
         tx.execute("UPDATE agent_run SET state=?,result=?,finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", params![state,result,run])?;
         tx.execute(
             "UPDATE item SET assignee='me',box_id=CASE WHEN box_id='projects' THEN 'projects' ELSE 'review' END,revision=revision+1,
-                    details=json_set(details,'$.agent_review',json('true')) WHERE id=?",
+                    details=json_remove(json_set(details,'$.agent_review',json('true')),'$.agent_turn') WHERE id=?",
             [id],
         )?;
         let item = show(&tx, id)?;
@@ -1679,7 +1710,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch(&format!("ALTER TABLE agent_background DROP COLUMN session; DROP TABLE dispatch_seen; DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
+        old.0.execute_batch(&format!("ALTER TABLE task_message DROP COLUMN delivered_at; ALTER TABLE task_message DROP COLUMN delivered_to; ALTER TABLE agent_background DROP COLUMN session; DROP TABLE dispatch_seen; DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1689,21 +1720,21 @@ mod tests {
     }
 
     #[test]
-    fn v12_migration_keeps_questions_and_adds_the_action() {
+    fn v13_migration_keeps_questions_and_adds_the_action() {
         let mut old = Sqlite::demo().unwrap();
         let new: questions::ImportQuestion = serde_json::from_value(serde_json::json!({
             "kind": "approval", "title": "Synthetic", "body": "Synthetic", "command": "synthetic"}))
         .unwrap();
         let id = old.import_question(&new, 10).unwrap();
         old.0
-            .execute_batch("ALTER TABLE local_question DROP COLUMN action; PRAGMA user_version=12;")
+            .execute_batch("ALTER TABLE local_question DROP COLUMN action; PRAGMA user_version=13;")
             .unwrap();
         let mut migrated = Sqlite::init(old.0, false).unwrap();
         let version: i64 = migrated
             .0
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let listed = migrated.questions(11).unwrap();
         let kept = listed.iter().find(|q| q.id == id).unwrap();
         assert_eq!(kept.command.as_deref(), Some("synthetic"));
@@ -1829,6 +1860,31 @@ mod tests {
     }
 
     #[test]
+    fn delivered_messages_are_context_not_new_instructions_for_the_next_run() {
+        let mut s = Sqlite::demo().unwrap();
+        let a = s.add_with_body("delivery fixture", "", "user").unwrap();
+        let a = s.assign(a.id, a.revision, "agent", "user").unwrap();
+        let a = s.instruct(a.id, a.revision, "worker: w1", "user").unwrap();
+        let a = s.send_message(a.id, a.revision, "first", "user").unwrap();
+        let first = s.conversation(a.id).unwrap()[0].id;
+        assert_eq!(s.deliver(a.id, first, "w1").unwrap(), 1);
+        assert_eq!(s.deliver(a.id, first, "w1").unwrap(), 0);
+        let a = s.send_message(a.id, a.revision, "second", "user").unwrap();
+        assert!(a.pending_message);
+        let prompt = s.agent_prompt(a.id).unwrap();
+        assert!(prompt.contains("user: first"), "{prompt}");
+        assert!(prompt.contains("New instruction:\nsecond"), "{prompt}");
+        assert!(!prompt.contains("New instruction:\nfirst"), "{prompt}");
+        let run = s.start_run(a.id, a.revision, "demo").unwrap();
+        let claimed = s.conversation(a.id).unwrap();
+        assert_eq!(claimed[0].run_id, None);
+        assert_eq!(claimed[0].delivered_to.as_deref(), Some("w1"));
+        assert_eq!(claimed[1].run_id, Some(run));
+        s.finish_run(run, "review", "ok").unwrap();
+        assert!(!s.show(a.id).unwrap().agent_turn);
+    }
+
+    #[test]
     fn agent_handback_keeps_projects_and_explicit_recovery_matches_id() {
         let mut store = Sqlite::rich_demo().unwrap();
         let p = store.show(7).unwrap();
@@ -1870,7 +1926,9 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "ALTER TABLE agent_background DROP COLUMN session;
+                "ALTER TABLE task_message DROP COLUMN delivered_at;
+                 ALTER TABLE task_message DROP COLUMN delivered_to;
+                 ALTER TABLE agent_background DROP COLUMN session;
                  DROP TABLE dispatch_seen;
                  DROP TABLE local_question;
                  {}

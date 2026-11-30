@@ -31,6 +31,7 @@ Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE].
           list [--json] [--box BOX] [--assignee me|agent] [--done | --open] [--all]\n\
           show ID [--with conversation,steps]\n\
 Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation ID\n\
+       message-delivered ID THROUGH TO (user messages up to THROUGH were handed to TO outside a run)\n\
        handback ID REV (TEXT | -) (\"your turn\": hand an action to the user) | handback-done ID REV\n\
        agent-report ID --run RUN (TEXT | -) (a running agent's report)\n\
        assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
@@ -86,6 +87,7 @@ enum Action<'a> {
     Archive(i64, i64),
     Reopen(i64, i64),
     Message(i64, i64, &'a str),
+    Delivered(i64, i64, &'a str),
     Reply(i64, i64, String),
     Handback(i64, i64, String),
     Assets(i64, bool),
@@ -710,6 +712,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
             store.answer(id, answer, crate::questions::now())?
         }
         Action::Message(id, rev, body) => print_json(&store.send_message(id, rev, body, actor)?)?,
+        Action::Delivered(id, through, to) => {
+            store.deliver(id, through, to)?;
+            print_json(&store.show(id)?)?
+        }
         Action::Reply(id, rev, body) => print_json(&store.reply(id, rev, &body, actor)?)?,
         Action::Handback(id, rev, text) => {
             print_json(&store.change_meta(id, rev, PlanField::YourTurn, &text, actor)?)?
@@ -862,7 +868,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         "show" => &["--with"],
         "retitle" | "move" | "done" | "archive" | "reopen" | "meta" | "step-attach"
         | "step-detach" | "step-order" | "watch-resolve" | "calendar-action" | "message"
-        | "assign" | "instruct" => &write,
+        | "assign" | "instruct" | "message-delivered" => &write,
         _ => &[],
     };
     flags.allow(command, allowed)?;
@@ -956,6 +962,9 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         }
         ["questions", id, choice] => Action::Answer(number(id)?, choice.parse()?),
         ["message", id, rev, body] => Action::Message(number(id)?, number(rev)?, body),
+        ["message-delivered", id, through, to] => {
+            Action::Delivered(number(id)?, number(through)?, to)
+        }
         ["reply", id, rev, rest @ ..] if rest.len() <= 1 => {
             if flags.as_role != Some("agent") {
                 return Err("reply needs --as agent".into());

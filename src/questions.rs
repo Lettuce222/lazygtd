@@ -85,10 +85,10 @@ CREATE INDEX local_question_pending ON local_question(hidden,deadline,id)
     WHERE answered_at IS NULL;
 ";
 
-/// v13: what an approval or send hands to `on_approval` besides the command
+/// v14: what an approval or send hands to `on_approval` besides the command
 /// and the draft (an MCP tool and its arguments, who runs it). lazygtd does
 /// not interpret it; the TUI shows it in full and passes it through.
-pub const V13: &str = "
+pub const V14: &str = "
 ALTER TABLE local_question ADD COLUMN action TEXT
     CHECK(action IS NULL OR (kind IN ('approval','send') AND json_valid(action)
                              AND json_type(action)='object'));
@@ -844,7 +844,7 @@ mod tests {
         cx.execute_batch(SCHEMA).unwrap();
         cx.execute_batch(V9).unwrap();
         cx.execute_batch(V10).unwrap();
-        cx.execute_batch(V13).unwrap();
+        cx.execute_batch(V14).unwrap();
         cx
     }
 
@@ -939,7 +939,7 @@ mod tests {
         cx.execute_batch(SCHEMA).unwrap();
         cx.execute_batch(V9).unwrap();
         cx.execute_batch(V10).unwrap();
-        cx.execute_batch(V13).unwrap();
+        cx.execute_batch(V14).unwrap();
         seed_demo(&cx, 100).unwrap();
         let id = list(&cx, 110).unwrap()[0].id;
         let barrier = Arc::new(Barrier::new(2));
