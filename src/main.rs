@@ -68,6 +68,8 @@ const DISPLAY_BOX_IDS: [&str; BOXES.len()] = [
 const INBOX: usize = 0;
 const NEXT: usize = 1;
 const WAITING: usize = 3;
+/// At most this many question rows sit above Next Actions.
+const QUESTION_ROWS: usize = 3;
 
 /// Whether the user is the one to move this open item next. Writing to the
 /// agent passes the turn to it until it replies or hands back.
@@ -212,6 +214,57 @@ impl Desk {
         };
         desk.reload()?;
         Ok(desk)
+    }
+
+    /// "#ID 題名" of an item a question is about, or a label when it has none.
+    fn question_item(&self, id: Option<i64>) -> String {
+        let Some(id) = id else {
+            return "項目なし".into();
+        };
+        let title = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|item| item.id == id)
+            .map(|item| item.title.clone())
+            .or_else(|| self.store.show(id).ok().map(|item| item.title));
+        match title {
+            Some(title) => format!("#{id} {title}"),
+            None => format!("#{id}"),
+        }
+    }
+
+    /// Rows for Next Actions: each waiting question with its item and how to
+    /// answer it. A live approval comes first, as `!` opens it first.
+    fn question_rows(&self) -> Vec<String> {
+        // The key comes first so it stays visible when the row is cut.
+        let mut rows = Vec::new();
+        if let Some(notice) = &self.live_review {
+            rows.push(format!(
+                "! で開く: {}の承認待ち {}",
+                notice.provider,
+                self.question_item(Some(notice.item_id))
+            ));
+        }
+        for (n, q) in self.questions.iter().enumerate() {
+            // `!` opens a live approval first; the questions follow it.
+            let after = if self.live_review.is_some() {
+                "承認待ちのあと "
+            } else {
+                ""
+            };
+            let how = if n == 0 {
+                format!("{after}! で答える")
+            } else {
+                format!("{after}! → j×{n}")
+            };
+            rows.push(format!(
+                "{how}: {}「{}」",
+                self.question_item(q.item_id),
+                q.title
+            ));
+        }
+        rows
     }
 
     fn picked(&self) -> Option<&Item> {
@@ -1363,10 +1416,23 @@ impl Desk {
                 continue;
             }
             let capacity = rect.height.saturating_sub(2) as usize;
-            let question_count = self.questions.len() + usize::from(self.live_review.is_some());
-            let show_question_row =
-                i == NEXT && question_count > 0 && capacity > usize::from(selected);
-            let capacity = capacity.saturating_sub(usize::from(show_question_row));
+            // One row per waiting question, naming its item and the key that
+            // answers it; keep at least one row for the selected task.
+            let mut question_rows = if i == NEXT {
+                self.question_rows()
+            } else {
+                Vec::new()
+            };
+            let room = capacity.saturating_sub(usize::from(selected));
+            if question_rows.len() > room.min(QUESTION_ROWS) {
+                let shown = room.min(QUESTION_ROWS).saturating_sub(1);
+                let rest = question_rows.len() - shown;
+                question_rows.truncate(shown);
+                if room > 0 {
+                    question_rows.push(format!("! ほか {rest} 件の問い（! で開き、j/k で順に）"));
+                }
+            }
+            let capacity = capacity.saturating_sub(question_rows.len());
             let offset = if selected {
                 self.selected_row.saturating_sub(capacity.saturating_sub(1))
             } else {
@@ -1405,14 +1471,9 @@ impl Desk {
                         BASE
                     })
                 });
-            let questions = if show_question_row {
-                vec![
-                    ListItem::new(format!("! 問い ({question_count})"))
-                        .style(Style::new().fg(Color::Rgb(224, 175, 104))),
-                ]
-            } else {
-                Vec::new()
-            };
+            let questions = question_rows
+                .into_iter()
+                .map(|row| ListItem::new(row).style(Style::new().fg(Color::Rgb(224, 175, 104))));
             let items = questions.into_iter().chain(task_items).collect::<Vec<_>>();
             f.render_widget(List::new(items).block(block), rect);
         }
@@ -1568,7 +1629,7 @@ impl Desk {
         } else if self.questions.is_empty() {
             String::new()
         } else {
-            format!(" ! 問い {}", self.questions.len())
+            format!(" ! 問い {}（! で答える）", self.questions.len())
         };
         let width = usize::from(detail.width.saturating_sub(2).max(1));
         let styles = render::markdown(&title, detail.width.saturating_sub(2));
@@ -1676,7 +1737,8 @@ impl Desk {
                         attached.push_str(&format!("\n\n{hook}"));
                     }
                     let bound=q.run_id.filter(|_|matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker)).map(|run|format!("\n実行 #{run} の問い。答えると、そのセッションを再開して送ります（承認ではありません）")).unwrap_or_default();
-                    let content=format!("{}{deadline}{bound}\n\n{}{attached}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
+                    let about=self.question_item(q.item_id);
+                    let content=format!("{}{deadline}{bound}\n項目: {about}\n\n{}{attached}\n\n{opts}\n\n番号: 選んで答える　j/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
                     let width=area.width.min(70);let height=21.min(area.height-2);
                     let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
                     let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));
@@ -2662,6 +2724,51 @@ mod tests {
         assert!(desk.mode == Mode::Desk);
         assert!(desk.store.show(dispatcher.id).unwrap().pending_message);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn question_rows_name_their_item_and_how_to_answer() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store.add_with_body("Synthetic asked", "", "user").unwrap();
+        let ask = |store: &mut Sqlite, item_id: Option<i64>, title: &str| {
+            let mut q = serde_json::json!({"kind": "worker", "title": title, "body": "b",
+                "choices": [{"id": 1, "label": "A", "recommended": true},
+                            {"id": 2, "label": "B", "recommended": false}]});
+            if let Some(id) = item_id {
+                q["item_id"] = id.into();
+            }
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let first = ask(&mut store, Some(item.id), "Which name");
+        ask(&mut store, None, "Loose one");
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        assert_eq!(
+            desk.question_rows(),
+            [
+                format!("! で答える: #{} Synthetic asked「Which name」", item.id),
+                "! → j×1: 項目なし「Loose one」".to_owned(),
+            ]
+        );
+        // Wide text renders with padding; compare without spaces.
+        let screen = view(&mut desk, 140, 40).concat().replace(' ', "");
+        assert!(!screen.contains("!問い("), "{screen}");
+        assert!(
+            screen.contains(&format!("!で答える:#{}Syntheticasked", item.id)),
+            "{screen}"
+        );
+        assert!(screen.contains("!→j×1:項目なし"), "{screen}");
+        assert!(screen.contains("!問い2（!で答える）"), "{screen}");
+        press(&mut desk, '!');
+        assert_eq!(desk.mode, Mode::Question(first));
+        let popup = view(&mut desk, 140, 40).concat().replace(' ', "");
+        assert!(
+            popup.contains(&format!("項目:#{}Syntheticasked", item.id)),
+            "{popup}"
+        );
+        assert!(popup.contains("番号:選んで答える"), "{popup}");
     }
 
     #[test]

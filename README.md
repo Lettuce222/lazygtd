@@ -70,6 +70,9 @@ and ordinary data commands run without an update check.
   Finished items are available from the CLI, not shown in active TUI boxes.
   `Enter` focuses the instruction/reply box, `p` manages project steps, `t`
   edits planning fields, `!` opens questions, and `o` shows artifacts.
+  Waiting questions sit at the top of Next Actions, one row each, with the key
+  that opens them and the item they are about (`! で答える: #12 題名「問い」`;
+  later ones say how many `j` to press after `!`).
   See the [Japanese demo walkthrough](docs/spec-progress.md).
 
 ```text
