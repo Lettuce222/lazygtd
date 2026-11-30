@@ -390,6 +390,17 @@ fn local_launch_path(path: &Path) -> bool {
     true
 }
 
+/// Check an `on_approval` hook (from the agent config or `--on-approval`)
+/// the same way as an agent executable, and return its canonical path.
+pub(crate) fn approval_hook_path(path: &Path) -> Result<PathBuf> {
+    if !local_launch_path(path) {
+        return Err("on_approval must be an absolute local path to an executable".into());
+    }
+    let path = path.canonicalize()?;
+    executable_metadata(&path)?;
+    Ok(path)
+}
+
 pub(crate) fn executable_metadata(path: &Path) -> Result<Metadata> {
     if !local_launch_path(path) {
         return Err(
@@ -683,16 +694,7 @@ impl Config {
         let on_approval = config
             .on_approval
             .as_deref()
-            .map(|path| -> Result<PathBuf> {
-                if !local_launch_path(path) {
-                    return Err(
-                        "on_approval must be an absolute local path to an executable".into(),
-                    );
-                }
-                let path = path.canonicalize()?;
-                self::executable_metadata(&path)?;
-                Ok(path)
-            })
+            .map(approval_hook_path)
             .transpose()?;
         if let Some(id) = config.dispatcher_item {
             if id < 1 {

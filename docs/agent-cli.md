@@ -207,4 +207,4 @@ lazygtd からの答えです（承認ではありません）
 どの書き込みも event の表に 1 行を残す（kind は `add` `move` `done` `archive` `reopen` `retitle` `edit-body`
 `assign` `instruct` `message` `reply` `plan-meta` `step-attach` `step-detach` `step-reorder`）。
 ステップの繰り上げなどの規則による変更は、actor `system:planning` で残る。
-DB の版は v12。v1〜v11 の DB は開いたときに移行し、古いアプリでは開けなくなる。
+DB の版は v13。v1〜v12 の DB は開いたときに移行し、古いアプリでは開けなくなる。

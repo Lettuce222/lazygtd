@@ -460,9 +460,73 @@ fn render_table(
     }
 }
 
+/// Whether a character could make shown text differ from what it is: control
+/// characters, format characters (zero-width, bidirectional overrides,
+/// joiners), variation selectors, tags, and spaces other than U+0020.
+fn hidden(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(
+            u32::from(c),
+            0x00A0
+                | 0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F
+                | 0x1160
+                | 0x17B4
+                | 0x17B5
+                | 0x180B..=0x180F
+                | 0x2000..=0x200F
+                | 0x2028..=0x202F
+                | 0x205F..=0x206F
+                | 0x3000
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFFB
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE0FFF
+        )
+}
+
+/// The text with every hidden character written as `⟨U+XXXX⟩`.
+pub(crate) fn reveal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden(c) {
+            out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text shown exactly as it is, line by line: no Markdown, hidden characters
+/// revealed, tabs as four spaces. For what an approval is about.
+pub(crate) fn verbatim(text: &str, style: Style) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|line| Line::styled(reveal(line).replace('\t', "    "), style))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_keeps_markdown_and_reveals_hidden_characters() {
+        let lines = verbatim("```\n**a**\u{200B}b\u{202E}c\u{3000}\n```", Style::new());
+        let shown: Vec<String> = lines.iter().map(text).collect();
+        assert_eq!(shown, ["```", "**a**⟨U+200B⟩b⟨U+202E⟩c⟨U+3000⟩", "```"]);
+        assert_eq!(
+            reveal("a\u{7}\u{FE0F}\u{E0041}"),
+            "a⟨U+0007⟩⟨U+FE0F⟩⟨U+E0041⟩"
+        );
+        assert_eq!(reveal("日本語 ok\tx"), "日本語 ok\tx");
+    }
+
     fn text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }

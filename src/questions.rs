@@ -85,6 +85,18 @@ CREATE INDEX local_question_pending ON local_question(hidden,deadline,id)
     WHERE answered_at IS NULL;
 ";
 
+/// v13: what an approval or send hands to `on_approval` besides the command
+/// and the draft (an MCP tool and its arguments, who runs it). lazygtd does
+/// not interpret it; the TUI shows it in full and passes it through.
+pub const V13: &str = "
+ALTER TABLE local_question ADD COLUMN action TEXT
+    CHECK(action IS NULL OR (kind IN ('approval','send') AND json_valid(action)
+                             AND json_type(action)='object'));
+";
+
+/// The largest `action` accepted, as compact JSON.
+pub const ACTION_MAX: usize = 16_384;
+
 /// The mark at the head of every delivered answer.
 pub const ANSWER_MARK: &str = "lazygtd からの答えです（承認ではありません）";
 
@@ -169,6 +181,8 @@ pub struct Question {
     pub draft_sha256: Option<String>,
     /// For kind send: where the draft goes.
     pub destination: Option<String>,
+    /// Approval or send: the object passed to `on_approval` unchanged.
+    pub action: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +266,7 @@ struct Extra<'a> {
     draft_path: Option<&'a str>,
     draft_sha256: Option<&'a str>,
     destination: Option<&'a str>,
+    action: Option<String>,
     /// Seconds a permission question stays open (180 at most).
     ttl: Option<i64>,
 }
@@ -288,6 +303,9 @@ pub struct ImportQuestion {
     pub draft_sha256: Option<String>,
     /// Send: where the draft goes (a PR, a channel, an address).
     pub destination: Option<String>,
+    /// Approval or send: a JSON object for `on_approval` (an MCP tool and its
+    /// arguments, who runs it). Shown in full, never interpreted.
+    pub action: Option<serde_json::Value>,
 }
 
 pub fn register(c: &Connection, new: &ImportQuestion, now: i64) -> Result<i64> {
@@ -308,11 +326,28 @@ pub fn register_with_ttl(
             "command と draft_path は承認と送信の確認の問いだけです",
         ));
     }
-    if new.kind != Kind::Send && (new.draft_sha256.is_some() || new.destination.is_some()) {
+    if !matches!(new.kind, Kind::Approval | Kind::Send)
+        && (new.draft_sha256.is_some() || new.action.is_some())
+    {
         return Err(Error::Invalid(
-            "draft_sha256 と destination は送信の確認の問いだけです",
+            "draft_sha256 と action は承認と送信の確認の問いだけです",
         ));
     }
+    if new.kind != Kind::Send && new.destination.is_some() {
+        return Err(Error::Invalid("destination は送信の確認の問いだけです"));
+    }
+    let action = match &new.action {
+        None => None,
+        Some(value @ serde_json::Value::Object(_)) => {
+            let text = serde_json::to_string(value)
+                .map_err(|_| Error::Invalid("action を保存できません"))?;
+            if text.len() > ACTION_MAX {
+                return Err(Error::Invalid("action は 16 KiB までです"));
+            }
+            Some(text)
+        }
+        Some(_) => return Err(Error::Invalid("action は JSON の object です")),
+    };
     if new
         .command
         .as_deref()
@@ -325,16 +360,17 @@ pub fn register_with_ttl(
         return Err(Error::Invalid("command または destination が不正です"));
     }
     if let Some(path) = &new.draft_path {
+        // Whatever is approved with a draft is approved for these exact bytes.
         let digest = draft_digest(path)?;
-        if new.kind == Kind::Send {
-            let registered = new
-                .draft_sha256
-                .as_deref()
-                .ok_or(Error::Invalid("送信の確認には draft_sha256 が要ります"))?;
-            if registered != digest {
-                return Err(Error::Invalid("draft_sha256 が下書きの中身と合いません"));
-            }
+        let registered = new
+            .draft_sha256
+            .as_deref()
+            .ok_or(Error::Invalid("下書きには draft_sha256 が要ります"))?;
+        if registered != digest {
+            return Err(Error::Invalid("draft_sha256 が下書きの中身と合いません"));
         }
+    } else if new.draft_sha256.is_some() {
+        return Err(Error::Invalid("draft_sha256 には draft_path が要ります"));
     }
     if new.kind == Kind::Send && (new.destination.is_none() || new.draft_path.is_none()) {
         return Err(Error::Invalid(
@@ -358,6 +394,7 @@ pub fn register_with_ttl(
                 draft_path: new.draft_path.as_deref(),
                 draft_sha256: new.draft_sha256.as_deref(),
                 destination: new.destination.as_deref(),
+                action,
                 ttl,
             },
             kind: new.kind,
@@ -416,8 +453,8 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
         serde_json::to_string(&choices).map_err(|_| Error::Invalid("選択肢を保存できません"))?;
     c.execute(
         "INSERT INTO local_question(item_id,kind,title,body,choices,hidden,created_at,deadline,run_id,
-             command,draft_path,draft_sha256,destination)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+             command,draft_path,draft_sha256,destination,action)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         params![
             item_id,
             kind.key(),
@@ -431,7 +468,8 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
             extra.command,
             extra.draft_path,
             extra.draft_sha256,
-            extra.destination
+            extra.destination,
+            extra.action
         ],
     )?;
     Ok(c.last_insert_rowid())
@@ -440,7 +478,7 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
 pub fn list(c: &Connection, now: i64) -> Result<Vec<Question>> {
     let mut statement = c.prepare(
         "SELECT id,item_id,kind,title,body,choices,created_at,deadline,run_id,
-             command,draft_path,draft_sha256,destination
+             command,draft_path,draft_sha256,destination,action
          FROM local_question WHERE hidden=0 AND answered_at IS NULL
          AND (deadline IS NULL OR deadline>?1)
          ORDER BY deadline IS NULL, deadline, id",
@@ -467,6 +505,11 @@ pub fn list(c: &Connection, now: i64) -> Result<Vec<Question>> {
             draft_path: row.get(10)?,
             draft_sha256: row.get(11)?,
             destination: row.get(12)?,
+            action: row
+                .get::<_, Option<String>>(13)?
+                .map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -617,6 +660,22 @@ pub fn answer_message(c: &Connection, question: i64) -> Result<String> {
 
 /// The sha256 (lowercase hex) of a draft file: an absolute path to a regular
 /// file of at most 1 MiB.
+/// Whether this answer approves: only the TUI may give it, because only the
+/// TUI shows the whole question and calls `on_approval`.
+pub fn approves(kind: Kind, answer: Answer<'_>) -> bool {
+    matches!(kind, Kind::Approval | Kind::Send) && answer == Answer::Choice(1)
+}
+
+/// The kind of an open question, if there is one with this id.
+pub fn kind_of(c: &Connection, id: i64) -> Result<Option<Kind>> {
+    Ok(c.query_row(
+        "SELECT kind FROM local_question WHERE id=?1 AND hidden=0",
+        [id],
+        |row| Kind::from_key(&row.get::<_, String>(0)?),
+    )
+    .optional()?)
+}
+
 pub fn draft_digest(path: &str) -> Result<String> {
     Ok(read_draft(path)?.1)
 }
@@ -669,7 +728,7 @@ pub fn set_hook_result(
 ) -> Result<()> {
     c.execute(
         "UPDATE local_question SET hook_status=?2,hook_note=?3
-         WHERE id=?1 AND kind IN ('approval','send') AND answered_at IS NOT NULL",
+         WHERE id=?1 AND kind IN ('approval','send')",
         params![question, status, note],
     )?;
     Ok(())
@@ -785,6 +844,7 @@ mod tests {
         cx.execute_batch(SCHEMA).unwrap();
         cx.execute_batch(V9).unwrap();
         cx.execute_batch(V10).unwrap();
+        cx.execute_batch(V13).unwrap();
         cx
     }
 
@@ -879,6 +939,7 @@ mod tests {
         cx.execute_batch(SCHEMA).unwrap();
         cx.execute_batch(V9).unwrap();
         cx.execute_batch(V10).unwrap();
+        cx.execute_batch(V13).unwrap();
         seed_demo(&cx, 100).unwrap();
         let id = list(&cx, 110).unwrap()[0].id;
         let barrier = Arc::new(Barrier::new(2));
@@ -966,6 +1027,7 @@ mod tests {
                     draft_path: None,
                     draft_sha256: None,
                     destination: None,
+                    action: None,
                 },
                 10,
             )
@@ -1025,6 +1087,7 @@ mod tests {
                     draft_path: Some(draft.clone()),
                     draft_sha256: Some(digest.clone()),
                     destination: Some("example.invalid/pr/1".into()),
+                    action: None,
                 },
                 10,
             )
@@ -1039,5 +1102,127 @@ mod tests {
         assert!(message.starts_with(ANSWER_MARK));
         assert!(message.ends_with("下書きの直しを頼みます: Shorten the second paragraph"));
         assert!(answer_message(&c, approve).is_err());
+    }
+
+    fn import(kind: Kind, extra: serde_json::Value) -> ImportQuestion {
+        let mut value =
+            serde_json::json!({"kind": kind, "title": "Synthetic", "body": "Synthetic"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn action_is_an_object_kept_unchanged_only_on_approvals_and_sends() {
+        let c = cx();
+        let action = serde_json::json!({"type": "mcp", "tool": "mcp__x__send", "params": {"channel": "C1"}, "worker": null});
+        let id = register(
+            &c,
+            &import(
+                Kind::Approval,
+                serde_json::json!({"command": "echo synthetic", "action": action}),
+            ),
+            10,
+        )
+        .unwrap();
+        let listed = list(&c, 11).unwrap();
+        assert_eq!(
+            listed.iter().find(|q| q.id == id).unwrap().action,
+            Some(action.clone())
+        );
+        for (kind, extra) in [
+            (Kind::Desk, serde_json::json!({"action": {"type": "bash"}})),
+            (
+                Kind::Worker,
+                serde_json::json!({"action": {"type": "bash"}}),
+            ),
+            (
+                Kind::Approval,
+                serde_json::json!({"action": ["not", "an", "object"]}),
+            ),
+            (Kind::Approval, serde_json::json!({"action": "text"})),
+            (
+                Kind::Approval,
+                serde_json::json!({"action": {"pad": "x".repeat(ACTION_MAX)}}),
+            ),
+        ] {
+            assert!(register(&c, &import(kind, extra), 10).is_err());
+        }
+        // The column refuses what the importer would, too.
+        assert!(
+            c.execute("UPDATE local_question SET action='[1]' WHERE id=?1", [id])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_approval_with_a_draft_needs_its_digest() {
+        let c = cx();
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("draft.md");
+        std::fs::write(&draft, "Synthetic draft").unwrap();
+        let path = draft.to_str().unwrap();
+        let digest = draft_digest(path).unwrap();
+        assert!(
+            register(
+                &c,
+                &import(Kind::Approval, serde_json::json!({"draft_path": path})),
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            register(
+                &c,
+                &import(
+                    Kind::Approval,
+                    serde_json::json!({"draft_path": path, "draft_sha256": "0".repeat(64)})
+                ),
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            register(
+                &c,
+                &import(Kind::Approval, serde_json::json!({"draft_sha256": digest})),
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            register(
+                &c,
+                &import(
+                    Kind::Approval,
+                    serde_json::json!({"draft_path": path, "draft_sha256": digest})
+                ),
+                10
+            )
+            .is_ok()
+        );
+        assert!(
+            register(
+                &c,
+                &import(
+                    Kind::Approval,
+                    serde_json::json!({"destination": "example.invalid"})
+                ),
+                10
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn only_choice_one_of_an_approval_or_send_approves() {
+        assert!(approves(Kind::Approval, Answer::Choice(1)));
+        assert!(approves(Kind::Send, Answer::Choice(1)));
+        assert!(!approves(Kind::Send, Answer::Choice(2)));
+        assert!(!approves(Kind::Send, Answer::Text("直して")));
+        assert!(!approves(Kind::Worker, Answer::Choice(1)));
+        assert!(!approves(Kind::Permission, Answer::Choice(1)));
     }
 }

@@ -24,6 +24,7 @@ No command: open TUI; --demo uses disposable in-memory data.
 --watch-private (with --watch-github) also reads private repositories the gh login can read.\n\
 --codex-review [--approved-note PATH] adds interactive Codex app-server review to --agent-config.\n\
 --claude-review shows live Claude questions/approval waits in Next Actions.\n\
+--on-approval /absolute/path/to/hook receives approvals given in the TUI (see docs/approval-hook.md).\n\
 Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE]...\n\
           edit-body ID REV (BODY | -) | retitle ID REV TITLE | move ID REV BOX\n\
           done ID REV | archive ID REV | reopen ID REV\n\
@@ -383,6 +384,7 @@ struct TuiOptions<'a> {
     private: bool,
     review: Option<crate::review_agent::Provider>,
     note: Option<&'a str>,
+    on_approval: Option<&'a str>,
 }
 
 fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
@@ -425,6 +427,10 @@ fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
             }
             ["--approved-note", value, rest @ ..] if options.note.is_none() => {
                 options.note = Some(value);
+                rest
+            }
+            ["--on-approval", value, rest @ ..] if options.on_approval.is_none() => {
+                options.on_approval = Some(value);
                 rest
             }
             _ => return Err("invalid or duplicate TUI options; see --help".into()),
@@ -484,7 +490,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 | "--watch-private"
                 | "--codex-review"
                 | "--claude-review"
-                | "--approved-note",
+                | "--approved-note"
+                | "--on-approval",
             ..,
         ]
     ) {
@@ -557,7 +564,21 @@ pub fn run(args: &[OsString]) -> Result<()> {
             } else {
                 None
             };
-            crate::tui(Box::new(store), demo, profile_path, config, watcher, review)?;
+            let on_approval = options
+                .on_approval
+                .map(|p| crate::agent::approval_hook_path(std::path::Path::new(p)))
+                .transpose()?;
+            crate::tui(
+                Box::new(store),
+                demo,
+                profile_path,
+                crate::TuiExtras {
+                    config,
+                    on_approval,
+                    watcher,
+                    review,
+                },
+            )?;
         }
         Action::Add(new, body) => print_json(&store.create(&NewItem {
             body: &body,
@@ -676,11 +697,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Action::Calendar(id, rev) => print_json(&store.calendar_action(id, rev, actor)?)?,
         Action::Recover(id, run) => store.recover_agent(id, run)?,
         Action::Questions => print_json(&store.questions(crate::questions::now())?)?,
-        Action::Answer(id, choice) => store.answer(
-            id,
-            crate::questions::Answer::Choice(choice),
-            crate::questions::now(),
-        )?,
+        Action::Answer(id, choice) => {
+            let answer = crate::questions::Answer::Choice(choice);
+            if store
+                .question_kind(id)?
+                .is_some_and(|kind| crate::questions::approves(kind, answer))
+            {
+                return Err(
+                    "承認は TUI で答えてください（CLI からは 2: 見送るだけを書けます）".into(),
+                );
+            }
+            store.answer(id, answer, crate::questions::now())?
+        }
         Action::Message(id, rev, body) => print_json(&store.send_message(id, rev, body, actor)?)?,
         Action::Reply(id, rev, body) => print_json(&store.reply(id, rev, &body, actor)?)?,
         Action::Handback(id, rev, text) => {

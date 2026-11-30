@@ -37,6 +37,7 @@ pub fn payload(question: &Question, choice: &Choice, token: &str) -> Value {
         "draft_path": question.draft_path,
         "draft_sha256": question.draft_sha256,
         "destination": question.destination,
+        "action": question.action,
         "token": token,
     })
 }
@@ -62,17 +63,32 @@ fn token() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The first line the hook wrote to standard error, shortened and with
+/// control and format characters shown as code points.
+fn reason(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut out = crate::render::reveal(line);
+    if out.chars().count() > 200 {
+        out = out.chars().take(200).collect::<String>() + "…";
+    }
+    Some(out)
+}
+
 pub fn call(hook: &Path, question: &Question, choice: &Choice) -> Outcome {
     match run(hook, question, choice) {
-        Ok(Some(0)) => Outcome {
+        Ok((Some(0), _)) => Outcome {
             status: Some(0),
             note: "on_approval に渡しました（終了コード 0）".into(),
         },
-        Ok(code) => Outcome {
+        Ok((code, stderr)) => Outcome {
             status: code.map(i64::from),
             note: format!(
-                "on_approval が失敗しました（終了コード {}）。承認は書けていません",
-                code.map_or_else(|| "なし".into(), |c| c.to_string())
+                "on_approval が失敗しました（終了コード {}{}）。承認は書けていません",
+                code.map_or_else(|| "なし".into(), |c| c.to_string()),
+                reason(&stderr)
+                    .map(|r| format!("、{r}"))
+                    .unwrap_or_default()
             ),
         },
         Err(e) => Outcome {
@@ -82,7 +98,10 @@ pub fn call(hook: &Path, question: &Question, choice: &Choice) -> Outcome {
     }
 }
 
-fn run(hook: &Path, question: &Question, choice: &Choice) -> io::Result<Option<i32>> {
+/// The most of the hook's standard error kept for the reason line.
+const STDERR_MAX: u64 = 4096;
+
+fn run(hook: &Path, question: &Question, choice: &Choice) -> io::Result<(Option<i32>, Vec<u8>)> {
     crate::agent::executable_metadata(hook).map_err(|e| io::Error::other(e.to_string()))?;
     let dir = tempfile::Builder::new()
         .prefix("lazygtd-approval-")
@@ -102,10 +121,18 @@ fn run(hook: &Path, question: &Question, choice: &Choice) -> io::Result<Option<i
         .env("LAZYGTD_APPROVAL_TOKEN_FILE", &token_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let writer = thread::spawn(move || stdin.write_all(&input));
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    // Keep the head and drain the rest, so a chatty hook never blocks on a full pipe.
+    let reader = thread::spawn(move || {
+        let mut head = Vec::new();
+        let _ = (&mut stderr).take(STDERR_MAX).read_to_end(&mut head);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        head
+    });
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -122,7 +149,8 @@ fn run(hook: &Path, question: &Question, choice: &Choice) -> io::Result<Option<i
         thread::sleep(Duration::from_millis(20));
     };
     let _ = writer.join();
+    let stderr = reader.join().unwrap_or_default();
     // The token directory is removed here, after the hook has exited.
     drop(dir);
-    Ok(status.code())
+    Ok((status.code(), stderr))
 }

@@ -1253,7 +1253,12 @@ fn answers_to_a_run_resume_its_session_once_it_stops() {
     let worker = import("worker");
     let approval = import("approval");
     assert!(lazygtd(&["questions", &worker, "1"]).status.success());
-    assert!(lazygtd(&["questions", &approval, "1"]).status.success());
+    // The CLI cannot approve; only "見送る" can be written from here.
+    fails(
+        lazygtd(&["questions", &approval, "1"]),
+        "承認は TUI で答えてください",
+    );
+    assert!(lazygtd(&["questions", &approval, "2"]).status.success());
     assert_eq!(
         json(lazygtd(&["question-status", &worker]))["state"],
         "pending"
@@ -1449,11 +1454,24 @@ fn send_and_approval_questions_carry_a_checked_draft_and_command() {
         import(json!({"kind": "desk", "title": "x", "body": "x", "command": "synthetic"})),
         "承認と送信の確認の問いだけ",
     );
+    fails(
+        import(json!({"kind": "approval", "title": "Run?", "body": "x",
+            "command": "synthetic-tool --apply", "draft_path": draft})),
+        "draft_sha256",
+    );
+    let action = json!({"type": "mcp", "tool": "mcp__synthetic__post", "params": {"channel": "C0"},
+        "body_key": "text", "worker": null});
     assert!(
         import(json!({"kind": "approval", "title": "Run?", "body": "x",
-            "command": "synthetic-tool --apply", "draft_path": draft}))
+            "draft_path": draft, "draft_sha256": digest, "action": action}))
         .status
         .success()
+    );
+    let listed = json(t.run(&["--db", "agent.db", "questions"]));
+    assert_eq!(listed.as_array().unwrap().last().unwrap()["action"], action);
+    fails(
+        import(json!({"kind": "worker", "title": "x", "body": "x", "action": {"type": "bash"}})),
+        "承認と送信の確認の問いだけ",
     );
 }
 

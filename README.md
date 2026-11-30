@@ -142,7 +142,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v11 databases use the same v12
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v12 databases use the same v13
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes

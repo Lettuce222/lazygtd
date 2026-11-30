@@ -129,6 +129,8 @@ struct Desk {
     questions: Vec<questions::Question>,
     profile_path: Option<PathBuf>,
     agent_config: Option<agent::Config>,
+    /// `--on-approval`: the hook approvals go to, before the agent config's.
+    on_approval: Option<PathBuf>,
     pr_watcher: Option<pr_watch::Watcher>,
     review_settings: Option<review_agent::Settings>,
     live_review: Option<review_agent::Notice>,
@@ -173,6 +175,7 @@ impl Desk {
             questions: Vec::new(),
             profile_path: None,
             agent_config: None,
+            on_approval: None,
             pr_watcher: None,
             review_settings: None,
             live_review: None,
@@ -616,15 +619,14 @@ impl Desk {
                         self.status = "PageDownで問いと選択肢の全文を確認してください".into()
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
-                        self.mode =
-                            Mode::Question(self.questions[(index + 1) % self.questions.len()].id)
+                        let next = self.questions[(index + 1) % self.questions.len()].id;
+                        self.open_question(next)
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
-                        self.mode = Mode::Question(
-                            self.questions
-                                [(index + self.questions.len() - 1) % self.questions.len()]
-                            .id,
-                        )
+                        let previous = self.questions
+                            [(index + self.questions.len() - 1) % self.questions.len()]
+                        .id;
+                        self.open_question(previous)
                     }
                     KeyCode::Char('t')
                         if matches!(
@@ -781,9 +783,8 @@ impl Desk {
                         self.note_visible = false;
                         self.mode = Mode::LiveReview;
                     } else if let Some(q) = self.questions.first() {
-                        self.question_scroll = 0;
-                        self.question_end = u16::MAX;
-                        self.mode = Mode::Question(q.id);
+                        let id = q.id;
+                        self.open_question(id);
                     } else {
                         self.status = "回答待ちの問いはありません".into();
                     }
@@ -1049,16 +1050,29 @@ impl Desk {
         });
     }
 
+    /// The hook an approval goes to: `--on-approval`, else the agent config's.
+    fn on_approval(&self) -> Option<&std::path::Path> {
+        self.on_approval.as_deref().or_else(|| {
+            self.agent_config
+                .as_ref()
+                .and_then(agent::Config::on_approval)
+        })
+    }
+
+    /// Open a question from its top; approving needs scrolling to its end again.
+    fn open_question(&mut self, id: i64) {
+        self.question_scroll = 0;
+        self.question_end = u16::MAX;
+        self.mode = Mode::Question(id);
+    }
+
     fn answer(&mut self, id: i64, answer: questions::Answer<'_>) {
         let question = self.questions.iter().find(|q| q.id == id).cloned();
         let approving = question.filter(|q| {
             matches!(q.kind, questions::Kind::Approval | questions::Kind::Send)
                 && answer == questions::Answer::Choice(1)
         });
-        if let Some(q) = approving
-            .as_ref()
-            .filter(|q| q.kind == questions::Kind::Send)
-        {
+        if let Some(q) = approving.as_ref().filter(|q| q.draft_path.is_some()) {
             // Approve only the exact draft that was on screen and registered.
             let current = q
                 .draft_path
@@ -1075,17 +1089,28 @@ impl Desk {
                 return;
             }
         }
+        // The hook runs before the answer is kept: if it cannot write the
+        // approval, the question stays open and can be approved again.
+        let outcome = approving.as_ref().map(|q| match self.on_approval() {
+            Some(hook) => approval_hook::call(hook, q, &q.choices[0]),
+            None => approval_hook::Outcome {
+                status: None,
+                note: "on_approval が設定されていないため、承認は記録だけです（書けていません）"
+                    .into(),
+            },
+        });
+        let hooked = self.on_approval().is_some();
+        if let Some(outcome) = outcome.as_ref().filter(|o| hooked && o.status != Some(0)) {
+            let _ = self
+                .store
+                .set_hook_result(id, outcome.status, &outcome.note);
+            self.status = format!("{}（問いは開いたままです）", outcome.note);
+            self.mode = Mode::Desk;
+            return;
+        }
         self.status = match self.store.answer(id, answer, questions::now()) {
-            Ok(()) if approving.is_some() => {
-                let q = approving.expect("checked above");
-                let choice = q.choices[0].clone();
-                let outcome = match self.agent_config.as_ref().and_then(agent::Config::on_approval) {
-                    Some(hook) => approval_hook::call(hook, &q, &choice),
-                    None => approval_hook::Outcome {
-                        status: None,
-                        note: "on_approval が設定されていないため、承認は記録だけです（書けていません）".into(),
-                    },
-                };
+            Ok(()) if outcome.is_some() => {
+                let outcome = outcome.expect("checked above");
                 let _ = self
                     .store
                     .set_hook_result(id, outcome.status, &outcome.note);
@@ -1681,34 +1706,13 @@ impl Desk {
             Mode::StepInput(_,_,existing,draft)=>popup(f,area,if *existing {"追加するタスクID"}else{"ステップを作る"},editor_text(draft,"Enter: 追加"),11),
             Mode::Question(id)=>{
                 if let Some(q)=self.questions.iter().find(|q|q.id==*id){
-                    let deadline=q.deadline.map(|d|format!("　残り{}秒",d.saturating_sub(questions::now()))).unwrap_or_default();
-                    let opts=q.choices.iter().map(|o|format!("{}: {}{}",o.id,o.label,if o.recommended{"（推奨）"}else{""})).collect::<Vec<_>>().join("\n");
-                    let text=match q.kind {questions::Kind::Desk|questions::Kind::Worker=>"　t: 自由記入",questions::Kind::Send=>"　t: 直しを頼む",_=>""};
-                    let mut attached=String::new();
-                    if let Some(destination)=&q.destination { attached.push_str(&format!("\n\n送り先: {destination}")); }
-                    if let Some(command)=&q.command { attached.push_str(&format!("\n\n実行するコマンド（全文）:\n```\n{command}\n```")); }
-                    if let Some(path)=&q.draft_path { attached.push_str(&format!("\n\n下書き: {path}")); }
-                    if q.kind==questions::Kind::Send {
-                        self.shown_draft=None;
-                        match q.draft_path.as_deref().map(questions::read_draft) {
-                            Some(Ok((draft,digest))) if Some(&digest)==q.draft_sha256.as_ref() => {
-                                attached.push_str(&format!("\nsha256: {digest}\n\n下書きの全文:\n```\n{draft}\n```"));
-                                self.shown_draft=Some((q.id,digest));
-                            }
-                            Some(Ok(_)) => attached.push_str("\n\n下書きが登録のあとに変わりました。承認できません。"),
-                            _ => attached.push_str("\n\n下書きを読めません。承認できません。"),
-                        }
-                    }
-                    if matches!(q.kind,questions::Kind::Approval|questions::Kind::Send) {
-                        let hook=self.agent_config.as_ref().and_then(agent::Config::on_approval).map_or_else(||"on_approval 無し（記録だけ）".to_owned(),|p|format!("承認すると on_approval を呼ぶ: {}",p.display()));
-                        attached.push_str(&format!("\n\n{hook}"));
-                    }
-                    let bound=q.run_id.filter(|_|matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker)).map(|run|format!("\n実行 #{run} の問い。答えると、そのセッションを再開して送ります（承認ではありません）")).unwrap_or_default();
-                    let content=format!("{}{deadline}{bound}\n\n{}{attached}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
+                    let hook=self.on_approval().map(|p|p.display().to_string());
+                    let (lines,shown)=question_lines(q,hook.as_deref(),area.width.min(70)-2);
+                    self.shown_draft=shown;
                     let width=area.width.min(70);let height=21.min(area.height-2);
                     let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
                     let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));
-                    let paragraph=Paragraph::new(render::markdown(&content,width-2)).style(BASE)
+                    let paragraph=Paragraph::new(lines).style(BASE)
                         .block(block).wrap(Wrap{trim:false});
                     self.question_end=paragraph.line_count(width-2).saturating_sub(height as usize).min(u16::MAX as usize) as u16;
                     self.question_scroll=self.question_scroll.min(self.question_end);
@@ -1904,19 +1908,125 @@ fn confirm_update(version: &semver::Version) -> io::Result<bool> {
     Ok(confirmed)
 }
 
+/// The lines of a question's screen, and the draft shown with its sha256.
+///
+/// What lazygtd itself vouches for (where it goes, the command, the draft,
+/// the action) comes first, verbatim: no Markdown, hidden characters shown
+/// as code points, so what is read is what is approved. The asker's own
+/// explanation follows under its own heading.
+fn question_lines(
+    q: &questions::Question,
+    hook: Option<&str>,
+    width: u16,
+) -> (Vec<ratatui::text::Line<'static>>, Option<(i64, String)>) {
+    use ratatui::text::Line;
+    let label = Style::new()
+        .fg(Color::Rgb(224, 175, 104))
+        .add_modifier(Modifier::BOLD);
+    let plain = Style::new();
+    let mut lines = Vec::new();
+    let deadline = q
+        .deadline
+        .map(|d| format!("　残り{}秒", d.saturating_sub(questions::now())))
+        .unwrap_or_default();
+    lines.push(Line::styled(
+        format!("{}{deadline}", render::reveal(&q.title)),
+        label,
+    ));
+    if let Some(run) = q
+        .run_id
+        .filter(|_| matches!(q.kind, questions::Kind::Desk | questions::Kind::Worker))
+    {
+        lines.push(Line::raw(format!(
+            "実行 #{run} の問い。答えると、そのセッションを再開して送ります（承認ではありません）"
+        )));
+    }
+    let mut shown = None;
+    let approval = matches!(q.kind, questions::Kind::Approval | questions::Kind::Send);
+    if approval {
+        let mut field = |title: &str, text: &str| {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(format!("── {title} ──"), label));
+            lines.extend(render::verbatim(text, plain));
+        };
+        if let Some(destination) = &q.destination {
+            field("送り先", destination);
+        }
+        if let Some(command) = &q.command {
+            field("実行するコマンド（全文）", command);
+        }
+        if let Some(path) = &q.draft_path {
+            match questions::read_draft(path) {
+                Ok((draft, digest)) if Some(&digest) == q.draft_sha256.as_ref() => {
+                    field("下書き", &format!("{path}\nsha256: {digest}"));
+                    field("下書きの全文", &draft);
+                    shown = Some((q.id, digest));
+                }
+                Ok(_) => field(
+                    "下書き",
+                    &format!("{path}\n登録のあとに変わりました。承認できません。"),
+                ),
+                Err(_) => field("下書き", &format!("{path}\n読めません。承認できません。")),
+            }
+        }
+        if let Some(action) = &q.action {
+            let pretty = serde_json::to_string_pretty(action).unwrap_or_default();
+            field("承認すると on_approval に渡すもの（action）", &pretty);
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("── 問いを出した側の説明 ──", label));
+    } else {
+        lines.push(Line::raw(""));
+    }
+    lines.extend(render::markdown(&q.body, width));
+    lines.push(Line::raw(""));
+    for o in &q.choices {
+        lines.push(Line::raw(format!(
+            "{}: {}{}",
+            o.id,
+            o.label,
+            if o.recommended { "（推奨）" } else { "" }
+        )));
+    }
+    if approval {
+        lines.push(Line::raw(""));
+        lines.push(Line::raw(hook.map_or_else(
+            || "on_approval 無し（記録だけ）".to_owned(),
+            |p| format!("承認すると on_approval を呼ぶ: {p}"),
+        )));
+    }
+    let text = match q.kind {
+        questions::Kind::Desk | questions::Kind::Worker => "　t: 自由記入",
+        questions::Kind::Send => "　t: 直しを頼む",
+        _ => "",
+    };
+    lines.push(Line::raw(""));
+    lines.push(Line::raw(format!(
+        "j/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る"
+    )));
+    (lines, shown)
+}
+
+/// What the TUI was opened with besides the store.
+pub(crate) struct TuiExtras {
+    pub config: Option<agent::Config>,
+    pub on_approval: Option<PathBuf>,
+    pub watcher: Option<pr_watch::Watcher>,
+    pub review: Option<review_agent::Settings>,
+}
+
 fn tui(
     store: Box<dyn Store>,
     demo: bool,
     path: Option<PathBuf>,
-    config: Option<agent::Config>,
-    pr_watcher: Option<pr_watch::Watcher>,
-    review_settings: Option<review_agent::Settings>,
+    extras: TuiExtras,
 ) -> io::Result<()> {
     let mut desk = Desk::new(store, demo).map_err(io::Error::other)?;
     desk.profile_path = path;
-    desk.agent_config = config;
-    desk.pr_watcher = pr_watcher;
-    desk.review_settings = review_settings;
+    desk.agent_config = extras.config;
+    desk.on_approval = extras.on_approval;
+    desk.pr_watcher = extras.watcher;
+    desk.review_settings = extras.review;
     let mut terminal = ratatui::try_init()?;
     let bracketed = execute!(io::stdout(), EnableBracketedPaste).is_ok();
     let result = (|| {
@@ -2378,7 +2488,7 @@ mod tests {
         std::fs::write(
             &hook,
             format!(
-                "#!/bin/sh\ncat > '{dir}/input.json'\ncat \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/token'\nstat -f %Lp \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/mode' 2>/dev/null || stat -c %a \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/mode'\nprintf '%s' \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/token-path'\nexit $(cat '{dir}/code')\n",
+                "#!/bin/sh\ncat > '{dir}/input.json'\ncat \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/token'\nstat -f %Lp \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/mode' 2>/dev/null || stat -c %a \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/mode'\nprintf '%s' \"$LAZYGTD_APPROVAL_TOKEN_FILE\" > '{dir}/token-path'\ncode=$(cat '{dir}/code')\n[ \"$code\" = 0 ] || printf '\\nworker \\342\\200\\256synthetic is unknown\\nsecond line\\n' >&2\nexit $code\n",
                 dir = root.display()
             ),
         )
@@ -2412,7 +2522,8 @@ mod tests {
         let approval = import(
             &mut store,
             questions::Kind::Approval,
-            serde_json::json!({"command": "synthetic-tool --apply fixture"}),
+            serde_json::json!({"command": "synthetic-tool --apply fixture",
+                "action": {"type": "bash", "worker": "synthetic-worker"}}),
         );
         let failing = import(&mut store, questions::Kind::Approval, serde_json::json!({}));
         let send = import(
@@ -2439,6 +2550,7 @@ mod tests {
         assert_eq!(input["kind"], "approval");
         assert_eq!(input["command"], "synthetic-tool --apply fixture");
         assert_eq!(input["choice"]["id"], 1);
+        assert_eq!(input["action"]["worker"], "synthetic-worker");
         let token = std::fs::read_to_string(root.join("token")).unwrap();
         assert_eq!(input["token"], token.as_str());
         assert_eq!(token.len(), 64);
@@ -2460,6 +2572,22 @@ mod tests {
             "{}",
             desk.status
         );
+        // The hook's first line of standard error is the reason, shown safely.
+        assert!(
+            desk.status.contains("worker ⟨U+202E⟩synthetic is unknown"),
+            "{}",
+            desk.status
+        );
+        assert!(!desk.status.contains("second line"));
+        // A refused approval is not kept: the question stays open to approve again.
+        let open = |desk: &Desk, id| {
+            desk.store
+                .questions(questions::now())
+                .unwrap()
+                .iter()
+                .any(|q| q.id == id)
+        };
+        assert!(open(&desk, failing));
         let results = desk.store.hook_results(item.id).unwrap();
         assert_eq!(
             results
@@ -2468,6 +2596,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(approval, Some(0)), (failing, Some(3))]
         );
+        std::fs::write(root.join("code"), "0").unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        desk.answer(failing, questions::Answer::Choice(1));
+        assert!(!open(&desk, failing));
+        assert!(desk.status.contains("終了コード 0"), "{}", desk.status);
 
         // A send approval needs the draft that was shown, unchanged.
         std::fs::write(root.join("code"), "0").unwrap();
@@ -2497,6 +2630,88 @@ mod tests {
         assert_eq!(input["draft_sha256"], digest.as_str());
         assert_eq!(input["destination"], "example.invalid/pr/1");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approval_screens_show_their_fields_verbatim_and_need_reading_to_the_end() {
+        let mut store = Sqlite::demo().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("draft.md");
+        let body = format!(
+            "```\n**not bold** [link](https://example.invalid)\u{200B}\n```\n{}",
+            (1..=60).map(|n| format!("line {n}\n")).collect::<String>()
+        );
+        std::fs::write(&draft, &body).unwrap();
+        let path = draft.to_str().unwrap();
+        let digest = questions::draft_digest(path).unwrap();
+        let import = |store: &mut Sqlite, q: serde_json::Value| {
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let send = import(
+            &mut store,
+            serde_json::json!({"kind": "send", "title": "Post?",
+            "body": "送り先: example.invalid/elsewhere", "destination": "example.invalid/pr/1",
+            "draft_path": path, "draft_sha256": digest,
+            "action": {"type": "mcp", "tool": "mcp__synthetic__post", "worker": null}}),
+        );
+        let other = import(
+            &mut store,
+            serde_json::json!({"kind": "approval", "title": "Run?",
+            "body": "Synthetic", "command": "synthetic-tool\u{202E}"}),
+        );
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        let text = |id: i64| {
+            let q = desk.questions.iter().find(|q| q.id == id).unwrap();
+            let (lines, shown) = question_lines(q, Some("/hook"), 68);
+            let text = lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (text, shown)
+        };
+        let (screen, shown) = text(send);
+        assert_eq!(shown, Some((send, digest.clone())));
+        // lazygtd's fields come before the asker's text, as written.
+        let field = screen.find("── 送り先 ──").unwrap();
+        let asker = screen.find("── 問いを出した側の説明 ──").unwrap();
+        assert!(field < asker, "{screen}");
+        assert!(screen.find("送り先: example.invalid/elsewhere").unwrap() > asker);
+        assert!(
+            screen.contains("```\n**not bold** [link](https://example.invalid)⟨U+200B⟩\n```"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("\"tool\": \"mcp__synthetic__post\""),
+            "{screen}"
+        );
+        assert!(screen.contains("承認すると on_approval を呼ぶ: /hook"));
+        assert!(text(other).0.contains("synthetic-tool⟨U+202E⟩"));
+
+        desk.open_question(send);
+        view(&mut desk, 100, 44);
+        // Not read to the end yet: 1 does not approve.
+        desk.key(KeyEvent::from(KeyCode::Char('1')));
+        assert!(desk.status.contains("PageDown"), "{}", desk.status);
+        for _ in 0..20 {
+            desk.key(KeyEvent::from(KeyCode::PageDown));
+            view(&mut desk, 100, 44);
+        }
+        assert!(desk.question_end > 0);
+        assert_eq!(desk.question_scroll, desk.question_end);
+        // Moving to another question starts it from the top again.
+        desk.key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(matches!(desk.mode, Mode::Question(id) if id == other));
+        assert_eq!(desk.question_scroll, 0);
+        assert_eq!(desk.question_end, u16::MAX);
     }
 
     #[cfg(unix)]

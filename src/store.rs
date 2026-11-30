@@ -584,6 +584,11 @@ impl Sqlite {
         )
     }
 
+    /// The kind of an open question.
+    pub fn question_kind(&self, id: i64) -> questions::Result<Option<questions::Kind>> {
+        questions::kind_of(&self.0, id)
+    }
+
     pub fn import_question(
         &mut self,
         new: &questions::ImportQuestion,
@@ -624,7 +629,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=12) => {}
+            (APP_ID, 1..=13) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -664,7 +669,10 @@ impl Sqlite {
         }
         if ver < 12 {
             tx.execute_batch(crate::background::V12)?;
-            tx.pragma_update(None, "user_version", 12)?;
+        }
+        if ver < 13 {
+            tx.execute_batch(questions::V13)?;
+            tx.pragma_update(None, "user_version", 13)?;
         }
         tx.commit()?;
         if file {
@@ -1678,6 +1686,33 @@ mod tests {
         assert_eq!(prior.result, "local reply");
         assert!(prior.session_id.is_none());
         assert_eq!(migrated.conversation(item.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v12_migration_keeps_questions_and_adds_the_action() {
+        let mut old = Sqlite::demo().unwrap();
+        let new: questions::ImportQuestion = serde_json::from_value(serde_json::json!({
+            "kind": "approval", "title": "Synthetic", "body": "Synthetic", "command": "synthetic"}))
+        .unwrap();
+        let id = old.import_question(&new, 10).unwrap();
+        old.0
+            .execute_batch("ALTER TABLE local_question DROP COLUMN action; PRAGMA user_version=12;")
+            .unwrap();
+        let mut migrated = Sqlite::init(old.0, false).unwrap();
+        let version: i64 = migrated
+            .0
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
+        let listed = migrated.questions(11).unwrap();
+        let kept = listed.iter().find(|q| q.id == id).unwrap();
+        assert_eq!(kept.command.as_deref(), Some("synthetic"));
+        assert_eq!(kept.action, None);
+        let with_action: questions::ImportQuestion = serde_json::from_value(serde_json::json!({
+            "kind": "approval", "title": "Synthetic", "body": "Synthetic", "command": "synthetic",
+            "action": {"type": "bash", "worker": null}}))
+        .unwrap();
+        assert!(migrated.import_question(&with_action, 12).is_ok());
     }
 
     #[test]
