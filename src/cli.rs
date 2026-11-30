@@ -37,7 +37,7 @@ Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY
       step-attach PROJECT REV ITEM ITEM_REV | step-detach PROJECT REV ITEM ITEM_REV\n\
       step-order PROJECT REV ITEM... | watch-resolve ID REV CLOSED_URL...
 \
-      Fields: due follow_up who then watch outcome short links since source\n\
+      Fields: due follow_up who then watch outcome short links since source workspace\n\
 Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply.\n\
 Writes: --by NAME records the change as agent:NAME. -- ends options.\n\
 Ask: questions [ID CHOICE] | question-import JSON | question-reply ID TEXT | question-reason ID TEXT\n\

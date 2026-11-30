@@ -929,9 +929,22 @@ impl Desk {
     }
 
     fn launch(&mut self, id: i64, rev: i64, prompt: String) {
-        let (Some(path), Some(config)) = (self.profile_path.clone(), self.agent_config.clone())
+        let (Some(path), Some(config)) = (self.profile_path.clone(), self.agent_config.as_ref())
         else {
             return;
+        };
+        let config = match self
+            .store
+            .show(id)
+            .map_err(|e| e.to_string())
+            .and_then(|item| config.for_item(&item).map_err(|e| e.to_string()))
+        {
+            Ok(config) => config,
+            Err(e) => {
+                self.mode = Mode::Desk;
+                self.status = e;
+                return;
+            }
         };
         let (tx, rx) = mpsc::channel();
         self.outgoing = Some(rx);
@@ -1259,6 +1272,7 @@ impl Desk {
                     ("成果", &m.outcome),
                     ("略称", &m.short),
                     ("状態の変更日", &m.since),
+                    ("作業場所", &m.workspace),
                 ] {
                     if let Some(v) = value {
                         summary.push_str(&format!("\n{label}: {v}"));
@@ -1399,7 +1413,7 @@ impl Desk {
             Mode::Add(draft) => popup(f, area, "Add Inbox item", editor_text(draft,"Enter: add"), 11),
             Mode::Instruct(_,draft) => popup(f,area,"Agent instructions",editor_text(draft,"Enter: save locally"),11),
             Mode::EditBody(_,draft)=>popup(f,area,"Edit body",editor_text(draft,"Enter: save"),11),
-            Mode::Plan(_,draft)=>popup(f,area,"項目の情報",format!("due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links=\n\n{draft}\n\nEnter: 保存　Esc: 取消"),10),
+            Mode::Plan(_,draft)=>popup(f,area,"項目の情報",format!("due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links= / workspace=\n\n{draft}\n\nEnter: 保存　Esc: 取消"),10),
             Mode::Steps(id,row)=>{
                 let steps=self.store.steps(*id).unwrap_or_default();
                 let from=row.saturating_sub(6).min(steps.len().saturating_sub(1));
@@ -1457,14 +1471,23 @@ n / Esc: 拒否　c: 実行を中断")
                     popup(f,area,"エージェントの承認待ち",body,height);
                 }
             }
-            Mode::SendConfirm(_,prompt)=>{
-                let destination=self.agent_config.as_ref().map_or_else(String::new,agent::Config::destination);
+            Mode::SendConfirm(item,prompt)=>{
+                // Show the workspace this item will use, not the default one.
+                let resolved = match self.agent_config.as_ref().map(|c| c.for_item(item)).transpose() {
+                    Ok(config) => config,
+                    Err(e) => {
+                        self.can_confirm = false;
+                        popup(f,area,"外部送信の確認",format!("送信できません: {e}\nEsc: 戻る"),8);
+                        return;
+                    }
+                };
+                let destination=resolved.as_ref().map_or_else(String::new,agent::Config::destination);
                 let scope=if self.review_settings.as_ref().is_some_and(|s| s.note.is_some()) {
                     "ファイル読み取り: 無効を要求。指定メモは別の確認が必要".into()
                 } else {
-                    self.agent_config.as_ref().map_or_else(String::new, agent::Config::launch_summary)
+                    resolved.as_ref().map_or_else(String::new, agent::Config::launch_summary)
                 };
-                let history = self.agent_config.as_ref().and_then(agent::Config::history_warning).unwrap_or("");
+                let history = resolved.as_ref().and_then(agent::Config::history_warning).unwrap_or("");
                 let review = self.review_settings.as_ref().map_or_else(String::new, |s| format!("\n{}（対話確認つき）", s.provider.label()));
                 let preview=format!("送信先: {destination}\n{scope}{review}\n{}{}\n\n{prompt}",agent::TRUST_WARNING, if history.is_empty() { String::new() } else { format!("\n{history}") });
                 let w=area.width.min(64).saturating_sub(2);

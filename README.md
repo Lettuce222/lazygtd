@@ -169,6 +169,7 @@ Optional integrations:
 - [Public GitHub PR monitoring](docs/pr-watch.md) while the TUI runs.
 - [Resume an exact Codex or Claude Code session](docs/agent-sessions.md).
 - [Background and parallel runs](docs/background-runs.md) (trusted Claude Code only).
+- [Choose a workspace per item](docs/workspaces.md), optionally in a git worktree.
 - [Live, narrowly scoped Codex and Claude review](docs/approvals.md) (read-only mode only).
 
 General command approvals from lazygtd itself, always-on automation, and
