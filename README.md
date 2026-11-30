@@ -168,7 +168,7 @@ rules file is passed. Demo mode cannot use either mode. See
 [trusted launch](docs/trusted-launch.md).
 
 Optional integrations:
-- [Public GitHub PR monitoring](docs/pr-watch.md) while the TUI runs.
+- [GitHub PR monitoring](docs/pr-watch.md) while the TUI runs: public repositories, or private ones with `--watch-private`.
 - [Resume an exact Codex or Claude Code session](docs/agent-sessions.md).
 - [Background and parallel runs](docs/background-runs.md) (trusted Claude Code only).
 - [Choose a workspace per item](docs/workspaces.md), optionally in a git worktree.
