@@ -32,6 +32,12 @@ release. Press `y` to update and reopen the TUI with the same arguments, or
 unavailable update check leaves the TUI available offline. The demonstration
 and ordinary data commands run without an update check.
 
+To run the newest `main` before its release, run `sh scripts/install-local.sh`
+from any checkout. It builds `origin/main` (not the checked-out branch) and
+installs it to `~/.local/bin/lazygtd`. Such a build prints
+`<version>+main.<commit>` for `--version` and skips the startup release
+check; `lazygtd update` switches it back to the newest release.
+
 ## Profiles and commands
 
 - `--demo` loads 46 synthetic Japanese sample tasks covering six visible boxes into an in-memory SQLite database.

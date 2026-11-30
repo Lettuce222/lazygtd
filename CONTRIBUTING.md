@@ -7,6 +7,7 @@ Run these checks on the branch before opening a pull request:
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked
     cargo run --locked -- --demo
+    python3 -m unittest discover -s scripts -p 'test_*.py'
 
 Use synthetic fixtures and temporary databases in tests. Do not add private
 task data, agent settings, credentials, built executables, or local DB files.
