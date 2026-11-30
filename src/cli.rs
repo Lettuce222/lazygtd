@@ -34,6 +34,7 @@ Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation I
        assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
        agent-preview ID CONFIG | agent-run ID REV CONFIG --send\n\
        agent-cleanup ID RUN CONFIG (remove a finished background session)\n\
+       agent-progress ID CONFIG (the run's Claude Code task list)\n\
        dispatch-queue CONFIG (tell dispatcher_item about new inbox items; send with agent-run)\n\
        --demo agent-simulate ID REV\n\
 Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY]\n\
@@ -42,6 +43,7 @@ Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY
 \
       Fields: due follow_up who then watch outcome short links since source workspace your_turn\n\
 Files: assets ID (list <DB>.assets/ID/) | assets-init ID (create it)\n\
+       backup PATH [--assets] (online copy of the DB, owner-only; PATH must not exist)\n\
 Body: --body-file PATH or --body - (standard input) for add, edit-body, step-add, reply, agent-report, handback.\n\
 Writes: --by NAME records the change as agent:NAME. -- ends options.\n\
 Ask: questions [ID CHOICE] | question-import JSON | question-reply ID TEXT | question-reason ID TEXT\n\
@@ -85,6 +87,8 @@ enum Action<'a> {
     Reply(i64, i64, String),
     Handback(i64, i64, String),
     Assets(i64, bool),
+    Backup(&'a str, bool),
+    AgentProgress(i64, &'a str),
     Report(i64, i64, String),
     Conversation(i64),
     Assign(i64, i64, &'a str),
@@ -116,6 +120,7 @@ struct Flags<'a> {
     all: bool,
     done: bool,
     open: bool,
+    assets: bool,
 }
 
 const VALUE_FLAGS: [&str; 10] = [
@@ -130,7 +135,7 @@ const VALUE_FLAGS: [&str; 10] = [
     "--as",
     "--with",
 ];
-const SWITCHES: [&str; 4] = ["--json", "--all", "--done", "--open"];
+const SWITCHES: [&str; 5] = ["--json", "--all", "--done", "--open", "--assets"];
 
 impl<'a> Flags<'a> {
     fn split(args: &[&'a str]) -> Result<(Vec<&'a str>, Self)> {
@@ -148,6 +153,7 @@ impl<'a> Flags<'a> {
                     "--json" => flags.json = true,
                     "--all" => flags.all = true,
                     "--done" => flags.done = true,
+                    "--assets" => flags.assets = true,
                     _ => flags.open = true,
                 }
             } else if let Some(&name) = VALUE_FLAGS.iter().find(|&&f| f == arg) {
@@ -663,6 +669,28 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Action::Handback(id, rev, text) => {
             print_json(&store.change_meta(id, rev, PlanField::YourTurn, &text, actor)?)?
         }
+        Action::Backup(path, assets) => {
+            let source = profile_path
+                .as_deref()
+                .ok_or("backup needs a database file")?;
+            let target = PathBuf::from(path);
+            let files = crate::backup::backup(source, &target, assets)?;
+            print_json(&serde_json::json!({
+                "path": target,
+                "assets": assets.then_some(files),
+            }))?;
+        }
+        Action::AgentProgress(id, path) => {
+            store.show(id)?;
+            let config = crate::agent::Config::load(std::path::Path::new(path))?;
+            let run = store.latest_run(id)?;
+            let progress = run.as_ref().and_then(|run| config.progress(run));
+            print_json(&serde_json::json!({
+                "run": run.as_ref().map(|run| run.id),
+                "activity": run.as_ref().map(|run| &run.activity),
+                "progress": progress,
+            }))?;
+        }
         Action::Assets(id, create) => {
             store.show(id)?;
             let path = profile_path
@@ -784,6 +812,7 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         "handback" => &body_flags,
         "handback-done" => &write,
         "question-wait" => &["--timeout"],
+        "backup" => &["--assets"],
         "list" => &["--json", "--box", "--assignee", "--done", "--open", "--all"],
         "show" => &["--with"],
         "retitle" | "move" | "done" | "archive" | "reopen" | "meta" | "step-attach"
@@ -914,6 +943,8 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         }
         ["handback-done", id, rev] => Action::Handback(number(id)?, number(rev)?, String::new()),
         ["assets", id] => Action::Assets(number(id)?, false),
+        ["backup", path] if !demo => Action::Backup(path, flags.assets),
+        ["agent-progress", id, config] if !demo => Action::AgentProgress(number(id)?, config),
         ["assets-init", id] if !demo => Action::Assets(number(id)?, true),
         ["conversation", id] => Action::Conversation(number(id)?),
         ["assign", id, rev, who] => Action::Assign(number(id)?, number(rev)?, who),

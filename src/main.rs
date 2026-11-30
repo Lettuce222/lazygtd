@@ -2,6 +2,7 @@ mod agent;
 mod approval_hook;
 mod approval_server;
 mod background;
+mod backup;
 mod claude_review;
 mod cli;
 mod db_file;
@@ -9,6 +10,7 @@ mod dispatcher;
 mod local_files;
 mod planning;
 mod pr_watch;
+mod progress;
 mod questions;
 mod render;
 mod review_agent;
@@ -139,6 +141,7 @@ struct Desk {
     /// The send question whose draft is on screen, with that draft's sha256.
     shown_draft: Option<(i64, String)>,
     last_dispatch: Option<Instant>,
+    progress_cache: std::cell::RefCell<Option<(i64, Instant, Option<String>)>>,
     can_confirm: bool,
     edit_request: Option<Item>,
     question_scroll: u16,
@@ -180,6 +183,7 @@ impl Desk {
             last_poll: None,
             shown_draft: None,
             last_dispatch: None,
+            progress_cache: std::cell::RefCell::new(None),
             can_confirm: false,
             edit_request: None,
             question_scroll: 0,
@@ -1193,6 +1197,22 @@ impl Desk {
         }
     }
 
+    /// The run's task list, read at most every few seconds per run.
+    fn progress_for(&self, run: &store::AgentRun) -> Option<String> {
+        let config = self.agent_config.as_ref()?;
+        let mut cache = self.progress_cache.borrow_mut();
+        let now = Instant::now();
+        if let Some((id, at, text)) = cache.as_ref()
+            && *id == run.id
+            && now.duration_since(*at) < Duration::from_secs(5)
+        {
+            return text.clone();
+        }
+        let text = config.progress(run).map(|p| progress::render(&p));
+        *cache = Some((run.id, now, text.clone()));
+        text
+    }
+
     /// Every few seconds, tell the dispatcher item about new inbox items.
     /// The message goes only to that item, and is shown on the usual
     /// confirmation screen unless `dispatcher_auto` is set.
@@ -1520,6 +1540,9 @@ impl Desk {
                             "\n実行 #{} · {} · {} ({})",
                             run.id, run.provider, run.state, run.activity
                         ));
+                        if let Some(progress) = self.progress_for(&run) {
+                            summary.push_str(&format!("\n{progress}"));
+                        }
                         if let Some(native) = &run.session_id {
                             summary.push_str(&format!("\nセッション: {native}"));
                         }

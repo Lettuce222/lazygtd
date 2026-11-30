@@ -194,6 +194,7 @@ pub trait Store {
         max_parallel: usize,
     ) -> Result<(i64, String)>;
     fn bind_background(&mut self, run: i64, handle: &str) -> Result<()>;
+    fn set_background_session(&mut self, run: i64, session: &str) -> Result<()>;
     /// Start a run whose whole input is the answer to `question`, resuming
     /// the asking run's session. `max_parallel` is set for a background run.
     fn start_answer_run(
@@ -274,6 +275,8 @@ pub struct AgentRun {
     pub background: Option<String>,
     /// The session name lazygtd gave a background run.
     pub session_name: Option<String>,
+    /// The background session's UUID as listed while it runs.
+    pub background_session: Option<String>,
 }
 
 const V2: &str = "
@@ -621,7 +624,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=11) => {}
+            (APP_ID, 1..=12) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -658,7 +661,10 @@ impl Sqlite {
         }
         if ver < 11 {
             tx.execute_batch(crate::dispatcher::SCHEMA)?;
-            tx.pragma_update(None, "user_version", 11)?;
+        }
+        if ver < 12 {
+            tx.execute_batch(crate::background::V12)?;
+            tx.pragma_update(None, "user_version", 12)?;
         }
         tx.commit()?;
         if file {
@@ -1387,10 +1393,10 @@ impl Store for Sqlite {
         questions::answer(&self.0, id, answer, now)
     }
     fn latest_run(&self, id: i64) -> Result<Option<AgentRun>> {
-        Ok(self.0.query_row("SELECT a.id,a.item_revision,a.provider,a.state,a.activity,a.result,a.started_at,a.finished_at,s.native_session,b.handle,b.name FROM agent_run a LEFT JOIN agent_session_run s ON s.run_id=a.id LEFT JOIN agent_background b ON b.run_id=a.id WHERE a.item_id=? ORDER BY a.id DESC LIMIT 1", [id], |r| Ok(AgentRun {
+        Ok(self.0.query_row("SELECT a.id,a.item_revision,a.provider,a.state,a.activity,a.result,a.started_at,a.finished_at,s.native_session,b.handle,b.name,b.session FROM agent_run a LEFT JOIN agent_session_run s ON s.run_id=a.id LEFT JOIN agent_background b ON b.run_id=a.id WHERE a.item_id=? ORDER BY a.id DESC LIMIT 1", [id], |r| Ok(AgentRun {
             id:r.get(0)?, item_revision:r.get(1)?, provider:r.get(2)?, state:r.get(3)?, activity:r.get(4)?,
             result:r.get(5)?, started_at:r.get(6)?, finished_at:r.get(7)?, session_id:r.get(8)?,
-            background:r.get(9)?, session_name:r.get(10)?,
+            background:r.get(9)?, session_name:r.get(10)?, background_session:r.get(11)?,
         })).optional()?)
     }
 
@@ -1442,6 +1448,10 @@ impl Store for Sqlite {
 
     fn bind_background(&mut self, run: i64, handle: &str) -> Result<()> {
         crate::background::bind(&self.0, run, handle)
+    }
+
+    fn set_background_session(&mut self, run: i64, session: &str) -> Result<()> {
+        crate::background::set_session(&self.0, run, session)
     }
 
     fn start_answer_run(
@@ -1661,7 +1671,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch(&format!("DROP TABLE dispatch_seen; DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
+        old.0.execute_batch(&format!("ALTER TABLE agent_background DROP COLUMN session; DROP TABLE dispatch_seen; DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1825,7 +1835,8 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "DROP TABLE dispatch_seen;
+                "ALTER TABLE agent_background DROP COLUMN session;
+                 DROP TABLE dispatch_seen;
                  DROP TABLE local_question;
                  {}
                  DROP TABLE agent_background;

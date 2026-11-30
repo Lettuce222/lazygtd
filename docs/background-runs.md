@@ -39,6 +39,14 @@ TUI を閉じても実行は続き、次に TUI か `agent-status` で確かめ�
   - 一覧に無い: 外で消されたとみなし、実行を失敗にする。
 - 設定を渡さない `agent-status ITEM` は、一覧を読まず、記録だけを出す。
 
+## 進み具合を見る
+
+- 一覧で見つけたセッションの UUID を、実行に結んで覚える（`agent-status` の `background_session`）。
+- 詳細には、そのセッションの Claude Code のタスクの一覧（`~/.claude/tasks/<UUID>/<番号>.json`、
+  `inherit_env` なら `CLAUDE_CONFIG_DIR`）から、ゴールとステップ（`[x]` 済み、`[>]` 進行中、`[ ]` これから）を出す。
+  読めなければ、今までどおり activity だけを出す。CLI では `agent-progress ITEM CONFIG`。
+- 前で動いた実行も、終わって結んだセッションがあれば、同じように出す。
+
 ## 片付ける
 
 `lazygtd agent-cleanup ITEM RUN CONFIG` は、終わった実行のセッションを
