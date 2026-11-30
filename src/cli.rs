@@ -29,8 +29,9 @@ Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE].
           list [--json] [--box BOX] [--assignee me|agent] [--done | --open] [--all]\n\
           show ID [--with conversation,steps]\n\
 Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation ID\n\
-       assign ID REV me|agent | instruct ID REV TEXT | agent-status ID\n\
+       assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
        agent-preview ID CONFIG | agent-run ID REV CONFIG --send\n\
+       agent-cleanup ID RUN CONFIG (remove a finished background session)\n\
        --demo agent-simulate ID REV\n\
 Plan: meta ID REV FIELD VALUE | steps PROJECT | step-add PROJECT REV TITLE [BODY]\n\
       step-attach PROJECT REV ITEM ITEM_REV | step-detach PROJECT REV ITEM ITEM_REV\n\
@@ -76,7 +77,8 @@ enum Action<'a> {
     Conversation(i64),
     Assign(i64, i64, &'a str),
     Instruct(i64, i64, &'a str),
-    AgentStatus(i64),
+    AgentStatus(i64, Option<&'a str>),
+    AgentCleanup(i64, i64, &'a str),
     AgentPreview(i64, &'a str),
     AgentRun(i64, i64, &'a str),
     Simulate(i64, i64),
@@ -624,10 +626,20 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Action::Instruct(id, rev, instructions) => {
             print_json(&store.instruct(id, rev, instructions, actor)?)?
         }
-        Action::AgentStatus(id) => {
+        Action::AgentStatus(id, config) => {
             store.show(id)?;
+            if let Some(path) = config {
+                let config = crate::agent::Config::load(std::path::Path::new(path))?;
+                crate::agent::poll_background(&mut store, &config)?;
+            }
             print_json(&store.latest_run(id)?)?;
         }
+        Action::AgentCleanup(id, run, path) => crate::agent::cleanup(
+            &mut store,
+            id,
+            run,
+            &crate::agent::Config::load(std::path::Path::new(path))?,
+        )?,
         Action::AgentPreview(id, path) => crate::agent::preview(
             &store,
             id,
@@ -777,7 +789,11 @@ fn parse<'a>(args: &[&'a str], demo: bool) -> Result<(Action<'a>, String)> {
         ["instruct", id, rev, instructions] => {
             Action::Instruct(number(id)?, number(rev)?, instructions)
         }
-        ["agent-status", id] => Action::AgentStatus(number(id)?),
+        ["agent-status", id] => Action::AgentStatus(number(id)?, None),
+        ["agent-status", id, config] if !demo => Action::AgentStatus(number(id)?, Some(config)),
+        ["agent-cleanup", id, run, config] if !demo => {
+            Action::AgentCleanup(number(id)?, number(run)?, config)
+        }
         ["agent-preview", id, config] if !demo => Action::AgentPreview(number(id)?, config),
         ["agent-run", id, rev, config, "--send"] if !demo => {
             Action::AgentRun(number(id)?, number(rev)?, config)

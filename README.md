@@ -140,7 +140,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v6 databases use the same v7
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v7 databases use the same v8
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes
@@ -168,11 +168,12 @@ rules file is passed. Demo mode cannot use either mode. See
 Optional integrations:
 - [Public GitHub PR monitoring](docs/pr-watch.md) while the TUI runs.
 - [Resume an exact Codex or Claude Code session](docs/agent-sessions.md).
+- [Background and parallel runs](docs/background-runs.md) (trusted Claude Code only).
 - [Live, narrowly scoped Codex and Claude review](docs/approvals.md) (read-only mode only).
 
 General command approvals from lazygtd itself, always-on automation, and
 import from the old Hub are outside this scope. Real runs are foreground in the
-launching terminal; a forced process shutdown may leave an active record
+launching terminal unless a trusted configuration opts into background runs; a forced process shutdown may leave an active record
 that needs manual recovery. After verifying the worker really stopped, run
 `agent-recover ID RUN --confirmed-stopped`. This only repairs the local record,
 it does not stop a live process. Demo mode never calls either CLI. Work data is

@@ -761,3 +761,197 @@ fn trusted_launch_uses_normal_settings_rules_file_and_is_announced() {
     );
     fails(t.run(&["--demo", "agent-preview", "1", config_arg]), "");
 }
+
+/// A fake Claude Code with `--bg`, `agents --json --all` and `rm`. Sessions
+/// live in a plain file the test edits to change their state.
+#[cfg(unix)]
+fn fake_background_claude(root: &std::path::Path) -> PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let exe = root.join("claude");
+    fs::write(root.join("sessions"), "").unwrap();
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/bin/sh
+dir='{dir}'
+case "$1" in
+agents)
+  printf '['; sep=''
+  while read h s n st; do
+    printf '%s{{"id":"%s","sessionId":"%s","name":"%s","kind":"background","state":"%s","cwd":"/fixture"}}' "$sep" "$h" "$s" "$n" "$st"; sep=','
+  done < "$dir/sessions"
+  printf ']\n'; exit 0;;
+rm)
+  printf '%s\n' "$2" >> "$dir/removed"
+  grep -v "^$2 " "$dir/sessions" > "$dir/sessions.new"; mv "$dir/sessions.new" "$dir/sessions"; exit 0;;
+esac
+: > "$dir/args"
+for a in "$@"; do printf '%s\n' "$a" >> "$dir/args"; done
+name=''; prev=''
+for a in "$@"; do [ "$prev" = --name ] && name=$a; prev=$a; done
+n=$(wc -l < "$dir/sessions" | tr -d ' ')
+printf 'bg0000%s 0000000%s-8270-7ced-86c1-929b50dadcb5 %s working\n' "$n" "$n" "$name" >> "$dir/sessions"
+printf 'started bg0000%s\n' "$n"
+"#,
+            dir = root.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    exe
+}
+
+#[cfg(unix)]
+fn set_session_state(root: &std::path::Path, handle: &str, state: &str) {
+    let path = root.join("sessions");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text
+        .lines()
+        .map(|line| {
+            let mut parts = line.split(' ').collect::<Vec<_>>();
+            if parts[0] == handle {
+                parts[3] = state;
+            }
+            parts.join(" ") + "\n"
+        })
+        .collect::<String>();
+    std::fs::write(path, text).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() {
+    use serde_json::json;
+    use std::fs;
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let exe = fake_background_claude(&root);
+    let db = root.join("agent.db");
+    let config = root.join("agent.json");
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config_arg = config.to_str().unwrap();
+    let base = json!({"provider":"claude","executable":exe,"workspace":workspace,
+        "mode":"trusted","session_mode":"persist","background":true});
+    fs::write(&config, base.to_string()).unwrap();
+    let task = |title: &str| {
+        let item = json(lazygtd(&["add", title, "--assignee", "agent"]));
+        let id = item["id"].to_string();
+        json(lazygtd(&["instruct", &id, "1", "synthetic directions"]));
+        id
+    };
+    let first = task("Synthetic first");
+    let second = task("Synthetic second");
+
+    let preview = json(lazygtd(&["agent-preview", &first, config_arg]));
+    assert_eq!(preview["background"], true);
+    assert_eq!(preview["max_parallel"], 1);
+
+    let run = json(lazygtd(&["agent-run", &first, "2", config_arg, "--send"]));
+    assert_eq!(run["state"], "running");
+    assert_eq!(run["background"], "bg00000");
+    let run_id = run["id"].to_string();
+    let args = fs::read_to_string(root.join("args")).unwrap();
+    let args = args.lines().collect::<Vec<_>>();
+    assert_eq!(args[..2], ["--bg", "--name"]);
+    assert_eq!(args[2], format!("lazygtd-{first}-{run_id}"));
+    assert!(!args.contains(&"-p"));
+    let dash = args.iter().position(|a| *a == "--").unwrap();
+    assert!(args[dash + 1..].join("\n").contains("synthetic directions"));
+
+    // The limit counts runs that are still running in the background.
+    fails(
+        lazygtd(&["agent-run", &second, "2", config_arg, "--send"]),
+        "max_parallel",
+    );
+    assert!(json(lazygtd(&["agent-status", &second])).is_null());
+    fails(
+        lazygtd(&["agent-cleanup", &first, &run_id, config_arg]),
+        "still running",
+    );
+
+    set_session_state(&root, "bg00000", "blocked");
+    let status = json(lazygtd(&["agent-status", &first, config_arg]));
+    assert_eq!(
+        (status["state"].as_str(), status["activity"].as_str()),
+        (Some("running"), Some("blocked"))
+    );
+
+    let session = "00000000-8270-7ced-86c1-929b50dadcb5";
+    let projects = root.join(".claude/projects/-fixture");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(
+        projects.join(format!("{session}.jsonl")),
+        [
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"early text"}]}}),
+            json!({"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent text"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"},{"type":"text","text":"synthetic background report"}]}}),
+            json!({"type":"system","subtype":"turn_duration"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+    set_session_state(&root, "bg00000", "done");
+    let status = json(lazygtd(&["agent-status", &first, config_arg]));
+    assert_eq!(status["state"], "review");
+    assert_eq!(status["result"], "synthetic background report");
+    assert_eq!(status["session_id"], session);
+    let item = json(lazygtd(&["show", &first]));
+    assert_eq!(item["assignee"], "me");
+    assert_eq!(item["agent_active"], false);
+
+    let cleaned = json(lazygtd(&["agent-cleanup", &first, &run_id, config_arg]));
+    assert_eq!(cleaned["cleaned"], true);
+    assert_eq!(
+        fs::read_to_string(root.join("removed")).unwrap(),
+        "bg00000\n"
+    );
+    assert!(workspace.is_dir());
+    fails(
+        lazygtd(&["agent-cleanup", &first, &run_id, config_arg]),
+        "already cleaned",
+    );
+
+    // With the first run finished, the second may start. A session that
+    // disappears from the list ends its run as failed.
+    let run = json(lazygtd(&["agent-run", &second, "2", config_arg, "--send"]));
+    assert_eq!(run["state"], "running");
+    fs::write(root.join("sessions"), "").unwrap();
+    let status = json(lazygtd(&["agent-status", &second, config_arg]));
+    assert_eq!(status["state"], "failed");
+
+    let rejected = |value: Value, message: &str| {
+        fs::write(&config, value.to_string()).unwrap();
+        fails(lazygtd(&["agent-preview", &first, config_arg]), message);
+    };
+    let mut readonly = base.clone();
+    readonly["mode"] = json!("readonly");
+    rejected(
+        readonly,
+        "background requires provider: claude and mode: trusted",
+    );
+    let mut codex = base.clone();
+    codex["provider"] = json!("codex");
+    rejected(codex, "background requires provider: claude");
+    let mut ephemeral = base.clone();
+    ephemeral["session_mode"] = json!("ephemeral");
+    rejected(ephemeral, "set session_mode: persist");
+    let mut foreground = base.clone();
+    foreground["background"] = json!(false);
+    foreground["max_parallel"] = json!(2);
+    rejected(foreground, "max_parallel requires background");
+    let mut too_many = base.clone();
+    too_many["max_parallel"] = json!(99);
+    rejected(too_many, "max_parallel must be 1 to");
+}

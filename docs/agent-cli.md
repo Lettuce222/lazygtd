@@ -143,4 +143,4 @@ lazygtd reply 12 11 --as agent --body-file report.md --by researcher
 どの書き込みも event の表に 1 行を残す（kind は `add` `move` `done` `archive` `reopen` `retitle` `edit-body`
 `assign` `instruct` `message` `reply` `plan-meta` `step-attach` `step-detach` `step-reorder`）。
 ステップの繰り上げなどの規則による変更は、actor `system:planning` で残る。
-DB の版は v7。v1〜v6 の DB は開いたときに移行し、古いアプリでは開けなくなる。
+DB の版は v8。v1〜v7 の DB は開いたときに移行し、古いアプリでは開けなくなる。

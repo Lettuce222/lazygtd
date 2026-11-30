@@ -30,7 +30,7 @@
 - 本文とまだ形を試す情報は、検証したSQLite JSONに入れる。ID、revision、
   箱、担当、日時付きメッセージ、実行と参照関係は普通の列・テーブルに置く。
 - 項目・関連・繰り上げ・実行と変更履歴はトランザクションにまとめる。
-  SQLiteの版番号を上げる移行も同じトランザクション。v1からv7に移せる。
+  SQLiteの版番号を上げる移行も同じトランザクション。v1からv8に移せる。
   古いアプリに戻すには更新前のバックアップを使う。旧Hubファイルは読み込まない。
 - 設定なしの `Enter` はローカルの未送信キューまで。明示した
   `--agent-config PATH` 付きなら送信先・実行範囲・本文の確認後、
@@ -38,6 +38,7 @@
   場合はCLIの `agent-preview` / `agent-run ... --send` を使う。
   標準では追加指示は最近の会話を文脈に含む新しい実行。
   [セッション設定](agent-sessions.md)で、Codex / Claude Codeの正確なUUIDを指定して再開できる。
+  信頼する起動のClaude Codeは、[バックグラウンドで並べて](background-runs.md)動かせる。
 - `question-import JSON` と `question-reply` / `question-reason` は
   手元の連携口。この口での登録・回答はローカルのみで、MCPやコマンドを許可しない。
   別の[Codex対話モード](approvals.md)では、実行中の要求に拒否または中断を返し、

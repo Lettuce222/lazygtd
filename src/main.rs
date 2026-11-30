@@ -1,5 +1,6 @@
 mod agent;
 mod approval_server;
+mod background;
 mod claude_review;
 mod cli;
 mod db_file;
@@ -102,6 +103,9 @@ enum Mode {
     Artifacts,
 }
 
+/// How often the TUI checks background sessions.
+const BACKGROUND_POLL: Duration = Duration::from_secs(10);
+
 struct Desk {
     entries: [Vec<Item>; BOXES.len()],
     store: Box<dyn Store>,
@@ -125,6 +129,9 @@ struct Desk {
     review_rx: Option<mpsc::Receiver<review_agent::Notice>>,
     note_visible: bool,
     outgoing: Option<mpsc::Receiver<String>>,
+    /// A background-session check in flight, and when the last one started.
+    polling: Option<mpsc::Receiver<String>>,
+    last_poll: Option<Instant>,
     can_confirm: bool,
     edit_request: Option<Item>,
     question_scroll: u16,
@@ -162,6 +169,8 @@ impl Desk {
             review_rx: None,
             note_visible: false,
             outgoing: None,
+            polling: None,
+            last_poll: None,
             can_confirm: false,
             edit_request: None,
             question_scroll: 0,
@@ -944,6 +953,9 @@ impl Desk {
                     .map_err(|e| e.to_string())
                 });
             let status = match result {
+                Ok(Some(run)) if run.background.is_some() && run.state == "running" => {
+                    format!("バックグラウンドで起動しました（実行 #{}）", run.id)
+                }
                 Ok(_) => "エージェントの返事が届きました".into(),
                 Err(e) => format!("エージェント実行: {e}"),
             };
@@ -1015,6 +1027,7 @@ impl Desk {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.poll_background(now);
         if let Ok(q) = self.store.questions(questions::now()) {
             self.questions = q;
         }
@@ -1047,6 +1060,54 @@ impl Desk {
                 Err(e) => self.status = e,
             }
         }
+    }
+
+    /// Every few seconds, ask the CLI whether background sessions stopped.
+    /// The check runs on its own connection so the screen never waits on it.
+    fn poll_background(&mut self, now: Instant) {
+        if let Some(rx) = &self.polling {
+            match rx.try_recv() {
+                Ok(message) => {
+                    self.polling = None;
+                    if !message.is_empty() {
+                        self.status = message;
+                    }
+                    let _ = self.reload();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.polling = None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        let (Some(path), Some(config)) = (&self.profile_path, &self.agent_config) else {
+            return;
+        };
+        if !config.background()
+            || self
+                .last_poll
+                .is_some_and(|last| now.duration_since(last) < BACKGROUND_POLL)
+            || !self
+                .store
+                .background_runs()
+                .is_ok_and(|runs| !runs.is_empty())
+        {
+            return;
+        }
+        self.last_poll = Some(now);
+        let (path, config) = (path.clone(), config.clone());
+        let (tx, rx) = mpsc::channel();
+        self.polling = Some(rx);
+        std::thread::spawn(move || {
+            let message = match store::Sqlite::open(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|mut store| {
+                    agent::poll_background(&mut store, &config).map_err(|e| e.to_string())
+                }) {
+                Ok(0) => String::new(),
+                Ok(n) => format!("バックグラウンドの実行が {n} 件終わりました"),
+                Err(e) => format!("バックグラウンドの確認: {e}"),
+            };
+            let _ = tx.send(message);
+        });
     }
 
     fn observe_read(&mut self, now: Instant) {

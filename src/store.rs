@@ -178,6 +178,20 @@ pub trait Store {
         provider: &str,
         scope: crate::sessions::Request<'_>,
     ) -> Result<()>;
+    /// Start a background run unless `max_parallel` runs are already running.
+    /// Returns the run and the session name to launch it under.
+    fn start_background_run(
+        &mut self,
+        id: i64,
+        rev: i64,
+        provider: &str,
+        scope: Option<crate::sessions::Request<'_>>,
+        max_parallel: usize,
+    ) -> Result<(i64, String)>;
+    fn bind_background(&mut self, run: i64, handle: &str) -> Result<()>;
+    fn background_runs(&self) -> Result<Vec<crate::background::Run>>;
+    fn background_run(&self, id: i64, run: i64) -> Result<Option<crate::background::Run>>;
+    fn mark_cleaned(&mut self, run: i64) -> Result<()>;
     fn progress(&mut self, run: i64, event: &str) -> Result<()>;
     fn finish_run(&mut self, run: i64, state: &str, result: &str) -> Result<()> {
         self.finish_run_scoped(run, state, result, None)
@@ -221,6 +235,8 @@ pub struct AgentRun {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub session_id: Option<String>,
+    /// The CLI's id for a background session (`attach`, `logs`, `rm`).
+    pub background: Option<String>,
 }
 
 const V2: &str = "
@@ -558,7 +574,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=7) => {}
+            (APP_ID, 1..=8) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -583,7 +599,10 @@ impl Sqlite {
         }
         if ver < 7 {
             tx.execute_batch(V7)?;
-            tx.pragma_update(None, "user_version", 7)?;
+        }
+        if ver < 8 {
+            tx.execute_batch(crate::background::SCHEMA)?;
+            tx.pragma_update(None, "user_version", 8)?;
         }
         tx.commit()?;
         if file {
@@ -792,6 +811,34 @@ fn task_change(tx: &Connection, item: &Item, kind: &str) -> Result<()> {
         params![item.id, item.revision, kind],
     )?;
     Ok(())
+}
+
+fn start_run(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    rev: i64,
+    provider: &str,
+    scope: Option<crate::sessions::Request<'_>>,
+) -> Result<i64> {
+    let item = current(tx, id, rev)?;
+    if !item.pending_message && (item.assignee != "agent" || item.instructions.is_empty()) {
+        return Err(StoreError::Invalid(
+            "assign to agent and save instructions first",
+        ));
+    }
+    let input = agent_prompt(tx, &item)?;
+    tx.execute("INSERT INTO agent_run(item_id,item_revision,provider,input,state) VALUES(?,?,?,?,'running')",
+            params![id,rev,provider,input])?;
+    let run = tx.last_insert_rowid();
+    if let Some(scope) = scope {
+        crate::sessions::reserve(tx, run, id, provider, scope)?;
+    }
+    talk::claim(tx, id, run)?;
+    tx.execute(
+        "UPDATE item SET details=json_remove(details,'$.agent_review') WHERE id=?",
+        [id],
+    )?;
+    Ok(run)
 }
 
 fn agent_prompt(c: &Connection, item: &Item) -> Result<String> {
@@ -1236,9 +1283,10 @@ impl Store for Sqlite {
         questions::answer(&self.0, id, answer, now)
     }
     fn latest_run(&self, id: i64) -> Result<Option<AgentRun>> {
-        Ok(self.0.query_row("SELECT a.id,a.item_revision,a.provider,a.state,a.activity,a.result,a.started_at,a.finished_at,s.native_session FROM agent_run a LEFT JOIN agent_session_run s ON s.run_id=a.id WHERE a.item_id=? ORDER BY a.id DESC LIMIT 1", [id], |r| Ok(AgentRun {
+        Ok(self.0.query_row("SELECT a.id,a.item_revision,a.provider,a.state,a.activity,a.result,a.started_at,a.finished_at,s.native_session,b.handle FROM agent_run a LEFT JOIN agent_session_run s ON s.run_id=a.id LEFT JOIN agent_background b ON b.run_id=a.id WHERE a.item_id=? ORDER BY a.id DESC LIMIT 1", [id], |r| Ok(AgentRun {
             id:r.get(0)?, item_revision:r.get(1)?, provider:r.get(2)?, state:r.get(3)?, activity:r.get(4)?,
             result:r.get(5)?, started_at:r.get(6)?, finished_at:r.get(7)?, session_id:r.get(8)?,
+            background:r.get(9)?,
         })).optional()?)
     }
 
@@ -1261,26 +1309,47 @@ impl Store for Sqlite {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let item = current(&tx, id, rev)?;
-        if !item.pending_message && (item.assignee != "agent" || item.instructions.is_empty()) {
-            return Err(StoreError::Invalid(
-                "assign to agent and save instructions first",
-            ));
-        }
-        let input = agent_prompt(&tx, &item)?;
-        tx.execute("INSERT INTO agent_run(item_id,item_revision,provider,input,state) VALUES(?,?,?,?,'running')",
-            params![id,rev,provider,input])?;
-        let run = tx.last_insert_rowid();
-        if let Some(scope) = scope {
-            crate::sessions::reserve(&tx, run, id, provider, scope)?;
-        }
-        talk::claim(&tx, id, run)?;
-        tx.execute(
-            "UPDATE item SET details=json_remove(details,'$.agent_review') WHERE id=?",
-            [id],
-        )?;
+        let run = start_run(&tx, id, rev, provider, scope)?;
         tx.commit()?;
         Ok(run)
+    }
+
+    fn start_background_run(
+        &mut self,
+        id: i64,
+        rev: i64,
+        provider: &str,
+        scope: Option<crate::sessions::Request<'_>>,
+        max_parallel: usize,
+    ) -> Result<(i64, String)> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::background::count_running(&tx)? >= max_parallel {
+            return Err(StoreError::Invalid(
+                "max_parallel runs are already running; wait for one to finish",
+            ));
+        }
+        let run = start_run(&tx, id, rev, provider, scope)?;
+        let name = crate::background::reserve(&tx, run, id)?;
+        tx.commit()?;
+        Ok((run, name))
+    }
+
+    fn bind_background(&mut self, run: i64, handle: &str) -> Result<()> {
+        crate::background::bind(&self.0, run, handle)
+    }
+
+    fn background_runs(&self) -> Result<Vec<crate::background::Run>> {
+        crate::background::running(&self.0)
+    }
+
+    fn background_run(&self, id: i64, run: i64) -> Result<Option<crate::background::Run>> {
+        crate::background::get(&self.0, id, run)
+    }
+
+    fn mark_cleaned(&mut self, run: i64) -> Result<()> {
+        crate::background::mark_cleaned(&self.0, run)
     }
 
     fn progress(&mut self, run: i64, event: &str) -> Result<()> {
@@ -1350,7 +1419,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch("DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
+        old.0.execute_batch("DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;").unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1514,7 +1583,8 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "ALTER TABLE item DROP COLUMN archived;
+                "DROP TABLE agent_background;
+                 ALTER TABLE item DROP COLUMN archived;
                  ALTER TABLE event RENAME TO event_v7;
                  {}
                  INSERT INTO event SELECT * FROM event_v7 WHERE kind IN ('add','move','done');
