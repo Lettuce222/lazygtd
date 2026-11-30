@@ -16,6 +16,23 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const REPO: &str = "https://github.com/Lettuce222/lazygtd";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BINARY: u64 = 100 * 1024 * 1024;
+/// Set by `scripts/install-local.sh` (for example `main.1a2b3c4`) when it builds
+/// `main` on this machine. Such a build is replaced by the script, not by the
+/// release check at startup.
+pub const LOCAL_BUILD: Option<&str> = option_env!("LAZYGTD_LOCAL_BUILD");
+
+/// The version `--version` prints: the Cargo version, with the local build as
+/// semver build metadata (`0.1.0-preview.8+main.1a2b3c4`).
+pub fn version_label() -> String {
+    label(VERSION, LOCAL_BUILD)
+}
+
+fn label(version: &str, local: Option<&str>) -> String {
+    match local.filter(|build| !build.is_empty()) {
+        Some(build) => format!("{version}+{build}"),
+        None => version.to_owned(),
+    }
+}
 
 #[derive(Deserialize)]
 struct Feed {
@@ -243,6 +260,16 @@ pub fn restart(executable: &Path, args: &[std::ffi::OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_builds_carry_their_commit_as_build_metadata() {
+        assert_eq!(label("0.1.0-preview.8", None), "0.1.0-preview.8");
+        assert_eq!(label("0.1.0-preview.8", Some("")), "0.1.0-preview.8");
+        let local = label("0.1.0-preview.8", Some("main.1a2b3c4"));
+        assert_eq!(local, "0.1.0-preview.8+main.1a2b3c4");
+        let parsed = Version::parse(&local).unwrap();
+        assert!(parsed < Version::parse("0.1.0-preview.9").unwrap());
+    }
 
     #[test]
     fn selects_the_highest_supported_published_release_including_previews() {
