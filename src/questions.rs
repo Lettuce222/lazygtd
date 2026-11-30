@@ -39,6 +39,52 @@ ALTER TABLE local_question ADD COLUMN delivery_note TEXT;
 ALTER TABLE local_question ADD COLUMN delivery_run INTEGER REFERENCES agent_run(id);
 ";
 
+/// v10: send-confirmation questions, the command and draft an approval is
+/// about, and what `on_approval` returned. The kind CHECK changes, so the
+/// table is rebuilt.
+pub const V10: &str = "
+CREATE TABLE local_question_v10 (
+    id INTEGER PRIMARY KEY,
+    item_id INTEGER REFERENCES item(id),
+    kind TEXT NOT NULL CHECK(kind IN ('desk','approval','permission','worker','send')),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    choices TEXT NOT NULL CHECK(json_valid(choices)),
+    hidden INTEGER NOT NULL CHECK(hidden IN (0,1)),
+    created_at INTEGER NOT NULL CHECK(created_at >= 0),
+    deadline INTEGER,
+    answer_option INTEGER CHECK(answer_option BETWEEN 1 AND 9),
+    answer_text TEXT,
+    answered_at INTEGER,
+    run_id INTEGER REFERENCES agent_run(id),
+    delivery TEXT CHECK(delivery IN ('pending','sent','failed')),
+    delivery_note TEXT,
+    delivery_run INTEGER REFERENCES agent_run(id),
+    command TEXT,
+    draft_path TEXT,
+    draft_sha256 TEXT,
+    destination TEXT,
+    hook_status INTEGER,
+    hook_note TEXT,
+    CHECK((kind='permission' AND deadline IS NOT NULL AND deadline > created_at)
+          OR (kind <> 'permission' AND deadline IS NULL)),
+    CHECK((answered_at IS NULL AND answer_option IS NULL AND answer_text IS NULL)
+       OR (answered_at IS NOT NULL AND (answer_option IS NOT NULL OR answer_text IS NOT NULL))),
+    CHECK(answered_at IS NULL OR (answered_at >= created_at AND
+                                  (deadline IS NULL OR answered_at < deadline))),
+    CHECK((kind='send') = (destination IS NOT NULL AND draft_path IS NOT NULL AND draft_sha256 IS NOT NULL)),
+    CHECK(kind IN ('approval','send') OR (command IS NULL AND draft_path IS NULL))
+) STRICT;
+INSERT INTO local_question_v10(id,item_id,kind,title,body,choices,hidden,created_at,deadline,
+    answer_option,answer_text,answered_at,run_id,delivery,delivery_note,delivery_run)
+SELECT id,item_id,kind,title,body,choices,hidden,created_at,deadline,
+    answer_option,answer_text,answered_at,run_id,delivery,delivery_note,delivery_run FROM local_question;
+DROP TABLE local_question;
+ALTER TABLE local_question_v10 RENAME TO local_question;
+CREATE INDEX local_question_pending ON local_question(hidden,deadline,id)
+    WHERE answered_at IS NULL;
+";
+
 /// The mark at the head of every delivered answer.
 pub const ANSWER_MARK: &str = "lazygtd からの答えです（承認ではありません）";
 
@@ -60,6 +106,8 @@ pub enum Kind {
     Approval,
     Permission,
     Worker,
+    /// Confirm an outbound draft before it is sent.
+    Send,
 }
 
 impl Kind {
@@ -69,6 +117,7 @@ impl Kind {
             Self::Approval => "承認の問い",
             Self::Permission => "許可の確認",
             Self::Worker => "worker の問い",
+            Self::Send => "送信の確認待ち",
         }
     }
 
@@ -78,6 +127,7 @@ impl Kind {
             Self::Approval => "approval",
             Self::Permission => "permission",
             Self::Worker => "worker",
+            Self::Send => "send",
         }
     }
 
@@ -87,6 +137,7 @@ impl Kind {
             "approval" => Ok(Self::Approval),
             "permission" => Ok(Self::Permission),
             "worker" => Ok(Self::Worker),
+            "send" => Ok(Self::Send),
             _ => Err(rusqlite::Error::InvalidQuery),
         }
     }
@@ -110,6 +161,14 @@ pub struct Question {
     pub choices: Vec<Choice>,
     pub created_at: i64,
     pub deadline: Option<i64>,
+    /// The full command an approval or send is about.
+    pub command: Option<String>,
+    /// The draft an approval or send is about (absolute path).
+    pub draft_path: Option<String>,
+    /// For kind send: the sha256 the draft must still have.
+    pub draft_sha256: Option<String>,
+    /// For kind send: where the draft goes.
+    pub destination: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,11 +228,15 @@ fn choice(id: u8, label: &str, recommended: bool) -> Choice {
 fn fixed_choices(kind: Kind) -> Option<Vec<Choice>> {
     match kind {
         Kind::Approval => Some(vec![
-            choice(1, "承認（記録のみ）", false),
+            choice(1, "承認する", false),
+            choice(2, "見送る", false),
+        ]),
+        Kind::Send => Some(vec![
+            choice(1, "送る（承認）", false),
             choice(2, "見送る", false),
         ]),
         Kind::Permission => Some(vec![
-            choice(1, "許可（記録のみ）", false),
+            choice(1, "許可する", false),
             choice(2, "拒否", false),
             choice(3, "理由を書く", false),
             choice(4, "ターミナルで決める（引継ぎを記録）", false),
@@ -182,9 +245,21 @@ fn fixed_choices(kind: Kind) -> Option<Vec<Choice>> {
     }
 }
 
+/// What an approval or send question carries besides its text.
+#[derive(Default)]
+struct Extra<'a> {
+    command: Option<&'a str>,
+    draft_path: Option<&'a str>,
+    draft_sha256: Option<&'a str>,
+    destination: Option<&'a str>,
+    /// Seconds a permission question stays open (180 at most).
+    ttl: Option<i64>,
+}
+
 struct Draft<'a> {
     item_id: Option<i64>,
     run_id: Option<i64>,
+    extra: Extra<'a>,
     kind: Kind,
     title: &'a str,
     body: &'a str,
@@ -205,9 +280,67 @@ pub struct ImportQuestion {
     pub choices: Vec<Choice>,
     #[serde(default)]
     pub hidden: bool,
+    /// Approval or send: the full command to run if approved.
+    pub command: Option<String>,
+    /// Approval or send: the absolute path of the draft to send.
+    pub draft_path: Option<String>,
+    /// Send: the sha256 (lowercase hex) of the draft as registered.
+    pub draft_sha256: Option<String>,
+    /// Send: where the draft goes (a PR, a channel, an address).
+    pub destination: Option<String>,
 }
 
 pub fn register(c: &Connection, new: &ImportQuestion, now: i64) -> Result<i64> {
+    register_with_ttl(c, new, now, None)
+}
+
+/// Register a question; a permission question closes after `ttl` seconds.
+pub fn register_with_ttl(
+    c: &Connection,
+    new: &ImportQuestion,
+    now: i64,
+    ttl: Option<i64>,
+) -> Result<i64> {
+    if !matches!(new.kind, Kind::Approval | Kind::Send)
+        && (new.command.is_some() || new.draft_path.is_some())
+    {
+        return Err(Error::Invalid(
+            "command と draft_path は承認と送信の確認の問いだけです",
+        ));
+    }
+    if new.kind != Kind::Send && (new.draft_sha256.is_some() || new.destination.is_some()) {
+        return Err(Error::Invalid(
+            "draft_sha256 と destination は送信の確認の問いだけです",
+        ));
+    }
+    if new
+        .command
+        .as_deref()
+        .is_some_and(|c| !safe_text(c, 16_384, true))
+        || new
+            .destination
+            .as_deref()
+            .is_some_and(|d| !safe_text(d, 512, false))
+    {
+        return Err(Error::Invalid("command または destination が不正です"));
+    }
+    if let Some(path) = &new.draft_path {
+        let digest = draft_digest(path)?;
+        if new.kind == Kind::Send {
+            let registered = new
+                .draft_sha256
+                .as_deref()
+                .ok_or(Error::Invalid("送信の確認には draft_sha256 が要ります"))?;
+            if registered != digest {
+                return Err(Error::Invalid("draft_sha256 が下書きの中身と合いません"));
+            }
+        }
+    }
+    if new.kind == Kind::Send && (new.destination.is_none() || new.draft_path.is_none()) {
+        return Err(Error::Invalid(
+            "送信の確認には destination と draft_path が要ります",
+        ));
+    }
     if let Some(run) = new.run_id {
         let item = new
             .item_id
@@ -220,6 +353,13 @@ pub fn register(c: &Connection, new: &ImportQuestion, now: i64) -> Result<i64> {
         Draft {
             item_id: new.item_id,
             run_id: new.run_id,
+            extra: Extra {
+                command: new.command.as_deref(),
+                draft_path: new.draft_path.as_deref(),
+                draft_sha256: new.draft_sha256.as_deref(),
+                destination: new.destination.as_deref(),
+                ttl,
+            },
             kind: new.kind,
             title: &new.title,
             body: &new.body,
@@ -242,6 +382,7 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
     let Draft {
         item_id,
         run_id,
+        extra,
         kind,
         title,
         body,
@@ -260,8 +401,12 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
         return Err(Error::Invalid("問いの本文または選択肢が不正です"));
     }
     let deadline = if kind == Kind::Permission {
+        let ttl = extra.ttl.unwrap_or(180);
+        if !(1..=180).contains(&ttl) {
+            return Err(Error::Invalid("回答期限は 1〜180 秒です"));
+        }
         Some(
-            now.checked_add(180)
+            now.checked_add(ttl)
                 .ok_or(Error::Invalid("回答期限が不正です"))?,
         )
     } else {
@@ -270,8 +415,9 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
     let choices =
         serde_json::to_string(&choices).map_err(|_| Error::Invalid("選択肢を保存できません"))?;
     c.execute(
-        "INSERT INTO local_question(item_id,kind,title,body,choices,hidden,created_at,deadline,run_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO local_question(item_id,kind,title,body,choices,hidden,created_at,deadline,run_id,
+             command,draft_path,draft_sha256,destination)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![
             item_id,
             kind.key(),
@@ -281,7 +427,11 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
             hidden,
             now,
             deadline,
-            run_id
+            run_id,
+            extra.command,
+            extra.draft_path,
+            extra.draft_sha256,
+            extra.destination
         ],
     )?;
     Ok(c.last_insert_rowid())
@@ -289,7 +439,8 @@ fn insert(c: &Connection, draft: Draft<'_>, now: i64) -> Result<i64> {
 
 pub fn list(c: &Connection, now: i64) -> Result<Vec<Question>> {
     let mut statement = c.prepare(
-        "SELECT id,item_id,kind,title,body,choices,created_at,deadline,run_id
+        "SELECT id,item_id,kind,title,body,choices,created_at,deadline,run_id,
+             command,draft_path,draft_sha256,destination
          FROM local_question WHERE hidden=0 AND answered_at IS NULL
          AND (deadline IS NULL OR deadline>?1)
          ORDER BY deadline IS NULL, deadline, id",
@@ -312,6 +463,10 @@ pub fn list(c: &Connection, now: i64) -> Result<Vec<Question>> {
             choices,
             created_at: row.get(6)?,
             deadline: row.get(7)?,
+            command: row.get(9)?,
+            draft_path: row.get(10)?,
+            draft_sha256: row.get(11)?,
+            destination: row.get(12)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -353,7 +508,8 @@ pub fn answer(c: &Connection, id: i64, response: Answer<'_>, now: i64) -> Result
             (Some(code), None)
         }
         Answer::Text(text)
-            if matches!(kind, Kind::Desk | Kind::Worker) && safe_text(text, 16_000, true) =>
+            if matches!(kind, Kind::Desk | Kind::Worker | Kind::Send)
+                && safe_text(text, 16_000, true) =>
         {
             (None, Some(text.trim()))
         }
@@ -364,7 +520,8 @@ pub fn answer(c: &Connection, id: i64, response: Answer<'_>, now: i64) -> Result
     };
     let updated = c.execute(
         "UPDATE local_question SET answer_option=?1,answer_text=?2,answered_at=?3,
-             delivery=CASE WHEN run_id IS NOT NULL AND kind IN ('desk','worker') THEN 'pending' END
+             delivery=CASE WHEN run_id IS NOT NULL AND (kind IN ('desk','worker')
+                 OR (kind='send' AND ?2 IS NOT NULL)) THEN 'pending' END
          WHERE id=?4 AND hidden=0 AND answered_at IS NULL
          AND (deadline IS NULL OR deadline>?3)",
         params![option, note, now, id],
@@ -434,12 +591,14 @@ pub fn answer_message(c: &Connection, question: i64) -> Result<String> {
         )
         .optional()?
         .ok_or(Error::Unavailable)?;
-    if !matches!(kind.as_str(), "desk" | "worker") {
+    // A send question's chosen option goes to on_approval, never to the agent.
+    if !(matches!(kind.as_str(), "desk" | "worker") || (kind == "send" && text.is_some())) {
         return Err(Error::Invalid(
             "承認と許可の問いの答えは、エージェントに送りません",
         ));
     }
     let answer = match (option, text) {
+        (_, Some(text)) if kind == "send" => format!("下書きの直しを頼みます: {text}"),
         (_, Some(text)) => text,
         (Some(option), None) => {
             let choices: Vec<Choice> =
@@ -454,6 +613,94 @@ pub fn answer_message(c: &Connection, question: i64) -> Result<String> {
         (None, None) => return Err(Error::Unavailable),
     };
     Ok(format!("{ANSWER_MARK}\n\n問い: {title}\n答え: {answer}"))
+}
+
+/// The sha256 (lowercase hex) of a draft file: an absolute path to a regular
+/// file of at most 1 MiB.
+pub fn draft_digest(path: &str) -> Result<String> {
+    Ok(read_draft(path)?.1)
+}
+
+/// The draft's text and sha256, read once so the two always match.
+pub fn read_draft(path: &str) -> Result<(String, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() || !safe_text(&path.to_string_lossy(), 4096, false) {
+        return Err(Error::Invalid("draft_path は絶対パスです"));
+    }
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| Error::Invalid("下書きを読めません"))?;
+    if !metadata.is_file() {
+        return Err(Error::Invalid(
+            "下書きは普通のファイルです（symlink は不可）",
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(1_048_577).read_to_end(&mut bytes))
+        .map_err(|_| Error::Invalid("下書きを読めません"))?;
+    if bytes.len() > 1_048_576 {
+        return Err(Error::Invalid("下書きは 1 MiB までです"));
+    }
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let text = String::from_utf8(bytes).map_err(|_| Error::Invalid("下書きは UTF-8 の文です"))?;
+    Ok((text, digest))
+}
+
+/// What `on_approval` returned for an answered approval or send question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HookResult {
+    pub question: i64,
+    pub kind: Kind,
+    pub title: String,
+    pub status: Option<i64>,
+    pub note: Option<String>,
+}
+
+pub fn set_hook_result(
+    c: &Connection,
+    question: i64,
+    status: Option<i64>,
+    note: &str,
+) -> Result<()> {
+    c.execute(
+        "UPDATE local_question SET hook_status=?2,hook_note=?3
+         WHERE id=?1 AND kind IN ('approval','send') AND answered_at IS NOT NULL",
+        params![question, status, note],
+    )?;
+    Ok(())
+}
+
+pub fn hook_results(c: &Connection, item: i64) -> Result<Vec<HookResult>> {
+    let mut statement = c.prepare(
+        "SELECT id,kind,title,hook_status,hook_note FROM local_question
+         WHERE item_id=?1 AND hook_note IS NOT NULL AND hidden=0 ORDER BY id",
+    )?;
+    Ok(statement
+        .query_map([item], |row| {
+            Ok(HookResult {
+                question: row.get(0)?,
+                kind: Kind::from_key(&row.get::<_, String>(1)?)?,
+                title: row.get(2)?,
+                status: row.get(3)?,
+                note: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The answer of a question: the option and the text, once answered.
+pub fn answer_of(c: &Connection, question: i64) -> Result<Option<(Option<u8>, Option<String>)>> {
+    Ok(c.query_row(
+        "SELECT answer_option,answer_text FROM local_question WHERE id=?1 AND answered_at IS NOT NULL",
+        [question],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?)
 }
 
 pub fn set_delivery(
@@ -511,6 +758,7 @@ pub fn seed_demo(c: &Connection, now: i64) -> Result<()> {
             Draft {
                 item_id: None,
                 run_id: None,
+                extra: Extra::default(),
                 kind,
                 title,
                 body,
@@ -536,6 +784,7 @@ mod tests {
         .unwrap();
         cx.execute_batch(SCHEMA).unwrap();
         cx.execute_batch(V9).unwrap();
+        cx.execute_batch(V10).unwrap();
         cx
     }
 
@@ -596,6 +845,7 @@ mod tests {
             Draft {
                 item_id: None,
                 run_id: None,
+                extra: Extra::default(),
                 kind: Kind::Approval,
                 title: "非表示",
                 body: "非表示",
@@ -628,6 +878,7 @@ mod tests {
             .unwrap();
         cx.execute_batch(SCHEMA).unwrap();
         cx.execute_batch(V9).unwrap();
+        cx.execute_batch(V10).unwrap();
         seed_demo(&cx, 100).unwrap();
         let id = list(&cx, 110).unwrap()[0].id;
         let barrier = Arc::new(Barrier::new(2));
@@ -711,6 +962,10 @@ mod tests {
                     body: "Synthetic body".into(),
                     choices: vec![choice(1, "Keep going", true)],
                     hidden: false,
+                    command: None,
+                    draft_path: None,
+                    draft_sha256: None,
+                    destination: None,
                 },
                 10,
             )
@@ -743,5 +998,46 @@ mod tests {
         c.execute("UPDATE agent_run SET state='review'", [])
             .unwrap();
         assert_eq!(ready(&c).unwrap(), [worker, desk]);
+    }
+
+    #[test]
+    fn a_change_request_on_a_send_question_goes_back_to_its_run() {
+        let c = cx();
+        c.execute_batch("INSERT INTO item VALUES(1); INSERT INTO agent_run VALUES(5,1,'running');")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("draft.md");
+        std::fs::write(&draft, "Synthetic draft").unwrap();
+        let draft = draft.to_str().unwrap().to_owned();
+        let digest = draft_digest(&draft).unwrap();
+        let ask = || {
+            register(
+                &c,
+                &ImportQuestion {
+                    item_id: Some(1),
+                    run_id: Some(5),
+                    kind: Kind::Send,
+                    title: "Post the synthetic comment?".into(),
+                    body: "Synthetic".into(),
+                    choices: vec![],
+                    hidden: false,
+                    command: None,
+                    draft_path: Some(draft.clone()),
+                    draft_sha256: Some(digest.clone()),
+                    destination: Some("example.invalid/pr/1".into()),
+                },
+                10,
+            )
+            .unwrap()
+        };
+        let (change, approve) = (ask(), ask());
+        answer(&c, change, Answer::Text("Shorten the second paragraph"), 11).unwrap();
+        answer(&c, approve, Answer::Choice(1), 11).unwrap();
+        assert_eq!(delivery(&c, change).unwrap().unwrap().state, "pending");
+        assert!(delivery(&c, approve).unwrap().is_none());
+        let message = answer_message(&c, change).unwrap();
+        assert!(message.starts_with(ANSWER_MARK));
+        assert!(message.ends_with("下書きの直しを頼みます: Shorten the second paragraph"));
+        assert!(answer_message(&c, approve).is_err());
     }
 }
