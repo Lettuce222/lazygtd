@@ -103,6 +103,8 @@ enum Mode {
     QuestionText(i64, bool, String),
     SendConfirm(Item, String),
     Artifacts,
+    /// Done and archived items, newest first, read-only.
+    Closed(Vec<Item>, usize),
 }
 
 /// How often the TUI checks background sessions.
@@ -206,6 +208,7 @@ impl Desk {
                 || item.body.to_lowercase().contains(&query);
             let needs_me = item.box_id == "review"
                 || item.agent_review
+                || item.planning.your_turn.is_some()
                 || item.unread_reply
                 || waiting_approval == Some(item.id)
                 || !planning::review_reasons(&item.planning, &item.box_id, &self.today).is_empty();
@@ -393,6 +396,13 @@ impl Desk {
                     self.mode = Mode::Desk;
                 }
             }
+            // Read-only: no key changes a closed item here.
+            Mode::Closed(items, row) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | '0') => self.mode = Mode::Desk,
+                KeyCode::Char('j') | KeyCode::Down if *row + 1 < items.len() => *row += 1,
+                KeyCode::Char('k') | KeyCode::Up => *row = row.saturating_sub(1),
+                _ => {}
+            },
             Mode::Help => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | '?')) {
                     self.mode = Mode::Desk;
@@ -872,6 +882,31 @@ impl Desk {
                         Err(e) => e.to_string(),
                     };
                 }
+                KeyCode::Char('m') => {
+                    if let Some(item) = self.picked().filter(|i| i.planning.your_turn.is_some()) {
+                        let result = self.store.change_meta(
+                            item.id,
+                            item.revision,
+                            planning::PlanField::YourTurn,
+                            "",
+                            "user",
+                        );
+                        self.result(result);
+                    } else {
+                        self.status = "この項目に「あなたの番」はありません".into();
+                    }
+                }
+                KeyCode::Char('0') => match self.store.list_all() {
+                    Ok(items) => {
+                        let closed = items
+                            .into_iter()
+                            .filter(|i| i.done || i.archived)
+                            .rev()
+                            .collect::<Vec<_>>();
+                        self.mode = Mode::Closed(closed, 0);
+                    }
+                    Err(e) => self.status = e.to_string(),
+                },
                 KeyCode::Char('R') if !self.demo && self.agent_config.is_some() => {
                     // Queue failed answers of this item for another delivery.
                     if let Some(id) = self.picked().map(|item| item.id) {
@@ -1416,6 +1451,9 @@ impl Desk {
                 let mut summary =
                     format!("#{}  r{}  担当: {}\n\n{}", x.id, x.revision, who, x.title);
                 let m = &x.planning;
+                if let Some(turn) = &m.your_turn {
+                    summary.push_str(&format!("\n\n## あなたの番（m で済ませる）\n{turn}"));
+                }
                 for (label, value) in [
                     ("締切", &m.due),
                     ("確認日", &m.follow_up),
@@ -1426,6 +1464,7 @@ impl Desk {
                     ("略称", &m.short),
                     ("状態の変更日", &m.since),
                     ("作業場所", &m.workspace),
+                    ("出どころ", &m.source),
                 ] {
                     if let Some(v) = value {
                         summary.push_str(&format!("\n{label}: {v}"));
@@ -1449,6 +1488,15 @@ impl Desk {
                         ));
                     }
                 }
+                if let Some(path) = &self.profile_path
+                    && let Ok(files) = local_files::artifact_files(path, x.id)
+                    && !files.is_empty()
+                {
+                    summary.push_str("\n\n## 成果物（o で開く）");
+                    for name in files {
+                        summary.push_str(&format!("\n- {name}"));
+                    }
+                }
                 if !x.body.is_empty() {
                     summary.push_str(&format!("\n\n{}", x.body));
                 }
@@ -1457,8 +1505,19 @@ impl Desk {
                 }
                 match self.store.latest_run(x.id) {
                     Ok(Some(run)) => {
+                        let agent = self
+                            .agent_config
+                            .as_ref()
+                            .map_or(run.provider.as_str(), agent::Config::display_name);
                         summary.push_str(&format!(
-                            "\n\n実行 #{} · {} · {} ({})",
+                            "\n\n担当のエージェント: {agent}{}",
+                            run.session_name
+                                .as_ref()
+                                .map(|name| format!("（セッション {name}）"))
+                                .unwrap_or_default()
+                        ));
+                        summary.push_str(&format!(
+                            "\n実行 #{} · {} · {} ({})",
                             run.id, run.provider, run.state, run.activity
                         ));
                         if let Some(native) = &run.session_id {
@@ -1585,7 +1644,7 @@ impl Desk {
         );
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
-            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U: scroll\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
+            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U: scroll\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
             Mode::Add(draft) => popup(f, area, "Add Inbox item", editor_text(draft,"Enter: add"), 11),
             Mode::Instruct(_,draft) => popup(f,area,"Agent instructions",editor_text(draft,"Enter: save locally"),11),
             Mode::EditBody(_,draft)=>popup(f,area,"Edit body",editor_text(draft,"Enter: save"),11),
@@ -1633,6 +1692,17 @@ impl Desk {
                     f.render_widget(Clear,rect);
                     f.render_widget(paragraph.scroll((self.question_scroll,0)),rect);
                 }
+            }
+            Mode::Closed(items,row)=>{
+                let from=row.saturating_sub(5);
+                let mut text=items.iter().enumerate().skip(from).take(8).map(|(i,x)|format!("{} #{} [{}] {}",if i==*row{">"}else{" "},x.id,if x.archived{"archived"}else{"done"},x.title)).collect::<Vec<_>>().join("\n");
+                if items.is_empty(){ text="済んだ項目はありません".into(); }
+                if let Some(x)=items.get(*row){
+                    let body=x.body.lines().take(8).collect::<Vec<_>>().join("\n");
+                    text.push_str(&format!("\n\n## #{} {}\n箱: {}{}\n\n{body}",x.id,x.title,x.box_id,x.planning.source.as_ref().map(|s|format!("\n出どころ: {s}")).unwrap_or_default()));
+                }
+                text.push_str("\n\nj/k: 選ぶ　Esc / 0: 戻る（読むだけ。reopen は CLI）");
+                popup(f,area,"済んだ項目",text,24)
             }
             Mode::Artifacts=>popup(f,area,"成果物（デモ）","report.md\n\n## 試作の確認結果\nタイトルと本文からタスクを作成できました。\n次は、実行結果を「次の行動」で確認してください。\n\nEsc: 閉じる".into(),10),
             Mode::LiveReview => {
@@ -1705,6 +1775,9 @@ n / Esc: 拒否　c: 実行を中断")
 
 fn format_task(item: &Item, today: &str) -> String {
     let mut reasons = planning::review_reasons(&item.planning, &item.box_id, today);
+    if item.planning.your_turn.is_some() {
+        reasons.push("あなたの番");
+    }
     if item.agent_review {
         reasons.push("確認");
     }
@@ -1913,6 +1986,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use planning::PlanField;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn press(desk: &mut Desk, c: char) -> bool {
@@ -2461,5 +2535,78 @@ mod tests {
         assert!(desk.mode == Mode::Desk);
         assert!(desk.store.show(dispatcher.id).unwrap().pending_message);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn your_turn_shows_in_next_actions_and_done_items_open_read_only() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store
+            .add_with_body("Synthetic handed back", "", "user")
+            .unwrap();
+        let item = store
+            .move_to(item.id, item.revision, "reference", "user")
+            .unwrap();
+        let item = store
+            .change_meta(
+                item.id,
+                item.revision,
+                PlanField::YourTurn,
+                "Sign the synthetic form",
+                "agent",
+            )
+            .unwrap();
+        let item = store
+            .change_meta(
+                item.id,
+                item.revision,
+                PlanField::Source,
+                "tracker:synthetic-1",
+                "user",
+            )
+            .unwrap();
+        let closed = store
+            .add_with_body("Synthetic finished", "Closed body", "user")
+            .unwrap();
+        store.done(closed.id, closed.revision, "user").unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        let row = desk.entries[NEXT]
+            .iter()
+            .position(|i| i.id == item.id)
+            .expect("your turn is in Next Actions");
+        assert_eq!(
+            format_task(&desk.entries[NEXT][row], &desk.today),
+            "あなたの番 · Synthetic handed back"
+        );
+        desk.selected_row = row;
+        let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
+        assert!(screen.contains("あなたの番（mで済ませる）"), "{screen}");
+        assert!(screen.contains("出どころ:tracker:synthetic-1"), "{screen}");
+        desk.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(
+            desk.store
+                .show(item.id)
+                .unwrap()
+                .planning
+                .your_turn
+                .is_none()
+        );
+        assert!(!desk.entries[NEXT].iter().any(|i| i.id == item.id));
+
+        desk.key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        let Mode::Closed(items, _) = &desk.mode else {
+            panic!("no done view");
+        };
+        assert_eq!(items[0].id, closed.id);
+        let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
+        assert!(screen.contains("済んだ項目"), "{screen}");
+        assert!(screen.contains("Closedbody"), "{screen}");
+        // Keys that change items elsewhere do nothing here.
+        for key in ['x', 'e', 'f'] {
+            desk.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        }
+        assert!(desk.store.show(closed.id).unwrap().done);
+        desk.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(desk.mode == Mode::Desk);
     }
 }

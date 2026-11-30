@@ -38,6 +38,9 @@ pub struct Meta {
     pub source: Option<String>,
     /// The agent configuration's workspace candidate chosen for this item.
     pub workspace: Option<String>,
+    /// "あなたの番": an action an agent handed back to the user, kept apart
+    /// from its replies until the user clears it.
+    pub your_turn: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -61,6 +64,7 @@ pub enum PlanField {
     Since,
     Source,
     Workspace,
+    YourTurn,
 }
 
 impl PlanField {
@@ -77,6 +81,7 @@ impl PlanField {
             "since" => Self::Since,
             "source" => Self::Source,
             "workspace" => Self::Workspace,
+            "your_turn" => Self::YourTurn,
             _ => return Err(StoreError::Invalid("unknown planning field")),
         })
     }
@@ -94,6 +99,7 @@ impl PlanField {
             Self::Since => "since",
             Self::Source => "source",
             Self::Workspace => "workspace",
+            Self::YourTurn => "your_turn",
         }
     }
 }
@@ -264,7 +270,8 @@ pub fn change_meta(
     field: PlanField,
     value: &str,
 ) -> Result<i64> {
-    let item = current(tx, id, rev, false)?;
+    // A running agent may hand an action back to the user.
+    let item = current_with(tx, id, rev, false, field == PlanField::YourTurn)?;
     check_box(field, &item.bx)?;
     let value = normalize(field, value)?;
     let path = format!("$.planning.{}", field.key());
@@ -477,6 +484,16 @@ struct Current {
 }
 
 fn current(tx: &Transaction<'_>, id: i64, expect: i64, allow_done: bool) -> Result<Current> {
+    current_with(tx, id, expect, allow_done, false)
+}
+
+fn current_with(
+    tx: &Transaction<'_>,
+    id: i64,
+    expect: i64,
+    allow_done: bool,
+    allow_running: bool,
+) -> Result<Current> {
     let (rev, bx, done, archived, active): (i64, String, bool, bool, bool) = tx
         .query_row(
             "SELECT revision,box_id,done,archived,
@@ -502,7 +519,7 @@ fn current(tx: &Transaction<'_>, id: i64, expect: i64, allow_done: bool) -> Resu
     if done && !allow_done {
         return Err(StoreError::Invalid("completed items cannot be changed"));
     }
-    if active {
+    if active && !allow_running {
         return Err(StoreError::Invalid("an agent is running on this item"));
     }
     Ok(Current { bx, done })

@@ -255,6 +255,63 @@ pub(crate) fn artifact_dir(db_path: &Path, id: i64) -> io::Result<PathBuf> {
     contained_dir(&root, OsStr::new(&id.to_string()))
 }
 
+/// Create `<DB>.assets/<ID>/` (owner-only) if it is missing, and return it
+/// resolved the same way as `artifact_dir`.
+pub(crate) fn init_artifact_dir(db_path: &Path, id: i64) -> io::Result<PathBuf> {
+    if id <= 0 {
+        return Err(invalid("task id must be a positive integer"));
+    }
+    let db = db_path.canonicalize()?;
+    let parent = db
+        .parent()
+        .ok_or_else(|| invalid("database has no parent directory"))?;
+    let mut root = db
+        .file_name()
+        .ok_or_else(|| invalid("database has no filename"))?
+        .to_os_string();
+    root.push(".assets");
+    let root = parent.join(root);
+    for dir in [root.clone(), root.join(id.to_string())] {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    artifact_dir(db_path, id)
+}
+
+/// The names in an item's artifact folder: `report.md` first, then by name.
+/// Folders end with `/`; links and hidden entries are left out. At most 100.
+pub(crate) fn artifact_files(db_path: &Path, id: i64) -> io::Result<Vec<String>> {
+    let dir = artifact_dir(db_path, id)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || linked(&meta) || name.chars().any(char::is_control) {
+            continue;
+        }
+        names.push(if meta.is_dir() {
+            format!("{name}/")
+        } else {
+            name
+        });
+    }
+    names.sort_by(|a, b| (a != "report.md", a).cmp(&(b != "report.md", b)));
+    names.truncate(100);
+    Ok(names)
+}
+
 #[cfg(not(windows))]
 fn command_path(path: &Path) -> PathBuf {
     path.to_owned()

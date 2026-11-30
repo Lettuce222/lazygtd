@@ -57,6 +57,9 @@
 - `watch-resolve ID REV CLOSED_URL...` は、別途確かめた結果を渡す口。
   確認が取れたURLが全件そろうまで同じ箱に置く。
   [GitHub監視の設定](pr-watch.md)を有効にした場合のみ、TUI稼働中に公開PRを自動確認する。
+- 詳細には、出どころ（`source`）、担当のエージェント（設定の `name` か provider と、
+  バックグラウンドのセッション名）、「あなたの番」（`handback`、`m` で済ませる）、
+  成果物の一覧（`report.md` が先頭）を出す。`0` で済んだ・archive した項目を読むだけで見る。
 - エディタではSQLite本文のコピーを専用一時ファイルで編集し、保存時に
   revisionを確かめる。 `LAZYGTD_EDITOR` / `EDITOR` は引数付きの
   シェル文字列ではなく実行ファイル名。成果物は特定DBの

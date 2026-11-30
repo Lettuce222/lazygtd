@@ -272,6 +272,8 @@ pub struct AgentRun {
     pub session_id: Option<String>,
     /// The CLI's id for a background session (`attach`, `logs`, `rm`).
     pub background: Option<String>,
+    /// The session name lazygtd gave a background run.
+    pub session_name: Option<String>,
 }
 
 const V2: &str = "
@@ -1385,10 +1387,10 @@ impl Store for Sqlite {
         questions::answer(&self.0, id, answer, now)
     }
     fn latest_run(&self, id: i64) -> Result<Option<AgentRun>> {
-        Ok(self.0.query_row("SELECT a.id,a.item_revision,a.provider,a.state,a.activity,a.result,a.started_at,a.finished_at,s.native_session,b.handle FROM agent_run a LEFT JOIN agent_session_run s ON s.run_id=a.id LEFT JOIN agent_background b ON b.run_id=a.id WHERE a.item_id=? ORDER BY a.id DESC LIMIT 1", [id], |r| Ok(AgentRun {
+        Ok(self.0.query_row("SELECT a.id,a.item_revision,a.provider,a.state,a.activity,a.result,a.started_at,a.finished_at,s.native_session,b.handle,b.name FROM agent_run a LEFT JOIN agent_session_run s ON s.run_id=a.id LEFT JOIN agent_background b ON b.run_id=a.id WHERE a.item_id=? ORDER BY a.id DESC LIMIT 1", [id], |r| Ok(AgentRun {
             id:r.get(0)?, item_revision:r.get(1)?, provider:r.get(2)?, state:r.get(3)?, activity:r.get(4)?,
             result:r.get(5)?, started_at:r.get(6)?, finished_at:r.get(7)?, session_id:r.get(8)?,
-            background:r.get(9)?,
+            background:r.get(9)?, session_name:r.get(10)?,
         })).optional()?)
     }
 

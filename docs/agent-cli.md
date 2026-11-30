@@ -61,7 +61,7 @@ lazygtd assign 12 7 agent
 lazygtd instruct 12 8 "再現手順を整理する"
 ```
 
-`meta ID REV FIELD VALUE` の FIELD は `due` `follow_up` `who` `then` `watch` `outcome` `short` `links` `since` `source` `workspace`（[作業場所の候補の名前](workspaces.md)）。
+`meta ID REV FIELD VALUE` の FIELD は `due` `follow_up` `who` `then` `watch` `outcome` `short` `links` `since` `source` `workspace`（[作業場所の候補の名前](workspaces.md)） `your_turn`（下の「あなたの番」）。
 空の VALUE で欄を消す。
 
 ## 閉じる・開き直す
@@ -106,6 +106,25 @@ lazygtd reply 12 11 --as agent --body-file report.md --by researcher
 - 次にその項目を lazygtd から実行するとき、この返事は「これまでの会話」としてプロンプトに入る。
 - `message ID REV TEXT` はユーザーからの指示で、次の実行に渡す待ちの行に入る。エージェントの返事には使わない。
 - `reply` は、実行が動いている項目には書けない。動いている実行からは、下の `agent-report` を使う。
+
+## あなたの番を戻す
+
+```sh
+lazygtd handback 12 14 --body-file next-step.md --by researcher
+lazygtd handback-done 12 15
+```
+
+- `handback ID REV (TEXT | - | --body-file PATH)` は、エージェントがユーザーに戻す行動を、返事とは別に
+  planning の `your_turn` に書く。項目は「次の行動」に「あなたの番」の印付きで出て、詳細の先頭に出る。
+  実行が動いている項目にも書ける（ほかの planning の欄は書けない）。actor は既定で `agent`。
+- 済んだら、TUI の `m` か `handback-done ID REV` で消す。event は kind `plan-meta`。
+
+## 成果物のフォルダ
+
+- `assets-init ID` は `<DB 名>.assets/<ID>/` を、持ち主だけが入れるフォルダ（`0700`）として作る
+  （あれば何もしない）。`assets ID` はフォルダのパスと中身の名前を JSON で出す。
+- 名前は `report.md` を先頭に、あとは名前の順。フォルダは末尾に `/`。隠しファイルと symlink は出さない。
+- TUI の詳細にも同じ一覧が出る。`o` でフォルダを開く。
 
 ## 動いている実行から報告する・問う
 
@@ -164,7 +183,7 @@ lazygtd からの答えです（承認ではありません）
   "planning": {
     "due": null, "calendar_action": false, "since": "2026-11-20",
     "follow_up": "2026-12-01", "who": "レビュアー", "then": null, "watch": null,
-    "outcome": null, "short": null, "links": [], "source": "https://example.invalid/pr/1", "workspace": null
+    "outcome": null, "short": null, "links": [], "source": "https://example.invalid/pr/1", "workspace": null, "your_turn": null
   },
   "project_id": null, "agent_review": false, "agent_active": false
 }
