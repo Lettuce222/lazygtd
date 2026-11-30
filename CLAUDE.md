@@ -31,6 +31,16 @@ lazygtd はまだ形を探している途中なので、使い勝手の直しや
 
    main が先に進んで衝突したら、`git fetch origin && git merge origin/main` で取り込み、テストを通し直して push してからマージする（rebase して force push しない）。
 
+   gh が PR を作れないとき（`Resource not accessible by integration`。gh のトークンに PR の権限が無い）は、PR を作らずに main へ直接入れる。`origin/main` から作ったブランチで `git merge --no-ff origin/<ブランチ>` し、テストを通し直してから、1 つのコマンドで push する。hook は lazygtd の checkout からの force でない main への push を承認なしで通す。
+
+   ```sh
+   git switch -c merge-<ブランチ> origin/main
+   git merge --no-ff origin/<ブランチ>
+   git push origin HEAD:main
+   ```
+
+   push が non-fast-forward で断られたら（ほかの worker が先に入れた）、`git fetch origin` して `git merge origin/main` で取り込み、テストを通してから push し直す。
+
 6. 手元の lazygtd を入れ替える: マージしたら、自分の worktree から実行する。
 
    ```sh
