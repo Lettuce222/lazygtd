@@ -52,6 +52,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           python3 -m unittest discover -s .github/scripts -p test_release_plan.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
 
   build:
     needs: [release-plan]

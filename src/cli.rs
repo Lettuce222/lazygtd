@@ -452,7 +452,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         return Ok(());
     }
     if matches!(args, [arg] if arg == "--version" || arg == "-V") {
-        println!("lazygtd {}", env!("CARGO_PKG_VERSION"));
+        println!("lazygtd {}", crate::update::version_label());
         return Ok(());
     }
     if matches!(args, [arg] if arg == "update") {
@@ -496,6 +496,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
 
     if matches!(action, Action::Tui(_))
         && !demo
+        && crate::update::LOCAL_BUILD.is_none()
         && let Ok(Some(version)) = crate::update::available()
         && crate::confirm_update(&version)?
     {
