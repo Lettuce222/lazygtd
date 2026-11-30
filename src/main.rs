@@ -67,6 +67,26 @@ const DISPLAY_BOX_IDS: [&str; BOXES.len()] = [
 ];
 const INBOX: usize = 0;
 const NEXT: usize = 1;
+const WAITING: usize = 3;
+/// At most this many question rows sit above Next Actions.
+const QUESTION_ROWS: usize = 3;
+
+/// Whether the user is the one to move this open item next. Writing to the
+/// agent passes the turn to it until it replies or hands back.
+fn users_turn(item: &Item, today: &str, awaiting_approval: bool) -> bool {
+    if awaiting_approval {
+        return true;
+    }
+    if item.agent_turn {
+        return false;
+    }
+    item.box_id == "review"
+        || item.agent_review
+        || item.planning.your_turn.is_some()
+        || item.unread_reply
+        || !planning::review_reasons(&item.planning, &item.box_id, today).is_empty()
+        || (display_box(&item.box_id) == NEXT && item.assignee != "agent")
+}
 
 fn display_box(id: &str) -> usize {
     if matches!(id, "review" | "desk") {
@@ -196,6 +216,57 @@ impl Desk {
         Ok(desk)
     }
 
+    /// "#ID 題名" of an item a question is about, or a label when it has none.
+    fn question_item(&self, id: Option<i64>) -> String {
+        let Some(id) = id else {
+            return "項目なし".into();
+        };
+        let title = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|item| item.id == id)
+            .map(|item| item.title.clone())
+            .or_else(|| self.store.show(id).ok().map(|item| item.title));
+        match title {
+            Some(title) => format!("#{id} {title}"),
+            None => format!("#{id}"),
+        }
+    }
+
+    /// Rows for Next Actions: each waiting question with its item and how to
+    /// answer it. A live approval comes first, as `!` opens it first.
+    fn question_rows(&self) -> Vec<String> {
+        // The key comes first so it stays visible when the row is cut.
+        let mut rows = Vec::new();
+        if let Some(notice) = &self.live_review {
+            rows.push(format!(
+                "! で開く: {}の承認待ち {}",
+                notice.provider,
+                self.question_item(Some(notice.item_id))
+            ));
+        }
+        for (n, q) in self.questions.iter().enumerate() {
+            // `!` opens a live approval first; the questions follow it.
+            let after = if self.live_review.is_some() {
+                "承認待ちのあと "
+            } else {
+                ""
+            };
+            let how = if n == 0 {
+                format!("{after}! で答える")
+            } else {
+                format!("{after}! → j×{n}")
+            };
+            rows.push(format!(
+                "{how}: {}「{}」",
+                self.question_item(q.item_id),
+                q.title
+            ));
+        }
+        rows
+    }
+
     fn picked(&self) -> Option<&Item> {
         self.entries[self.selected_box].get(self.selected_row)
     }
@@ -212,28 +283,24 @@ impl Desk {
                 || query.is_empty()
                 || item.title.to_lowercase().contains(&query)
                 || item.body.to_lowercase().contains(&query);
-            let needs_me = item.box_id == "review"
-                || item.agent_review
-                || item.planning.your_turn.is_some()
-                || item.unread_reply
-                || waiting_approval == Some(item.id)
-                || !planning::review_reasons(&item.planning, &item.box_id, &self.today).is_empty();
+            let mine = users_turn(&item, &self.today, waiting_approval == Some(item.id));
             // A Next Actions projection must not change the persisted assignee or
             // remove the original project/waiting entry.
-            if box_id != NEXT && needs_me && (self.selected_box != NEXT || matches) {
-                let mut own = item.clone();
-                own.assignee = "me".into();
-                entries[NEXT].push(own);
+            if box_id != NEXT && mine && (self.selected_box != NEXT || matches) {
+                entries[NEXT].push(item.clone());
             }
             if item.project_id.is_some() && item.box_id == "someday" {
                 continue;
             }
-            if box_id != self.selected_box || matches {
-                let mut item = item;
-                if box_id == NEXT && needs_me {
-                    item.assignee = "me".into();
-                }
-                entries[box_id].push(item);
+            // Next Actions holds only what the user moves next; an action that
+            // waits for the agent shows under Waiting For until it comes back.
+            let shown = if box_id == NEXT && !mine {
+                WAITING
+            } else {
+                box_id
+            };
+            if shown != self.selected_box || matches {
+                entries[shown].push(item);
             }
         }
         if let Some(id) = waiting_approval {
@@ -621,6 +688,7 @@ impl Desk {
                 KeyCode::Esc => self.mode = Mode::Desk,
                 KeyCode::Enter if !draft.trim().is_empty() => {
                     let id = item.id;
+                    let to = recipient(item);
                     let result = self.store.send_message(id, item.revision, draft, "user");
                     if result.is_ok() {
                         self.mode = Mode::Desk;
@@ -633,8 +701,10 @@ impl Desk {
                         } else if self.agent_config.is_some() {
                             self.confirm_send(id);
                         } else {
-                            self.status =
-                                "端末に保存済み（未送信）。agent-preview / agent-run で実行".into();
+                            // The orchestrator's watcher forwards it and marks it delivered.
+                            self.status = format!(
+                                "{to}へ送りました。届くと（未送信）が消えます。返事までは連絡待ちに出ます"
+                            );
                         }
                     } else if matches!(&result, Err(StoreError::Stale { .. })) {
                         if let Ok(latest) = self.store.show(id) {
@@ -1346,10 +1416,23 @@ impl Desk {
                 continue;
             }
             let capacity = rect.height.saturating_sub(2) as usize;
-            let question_count = self.questions.len() + usize::from(self.live_review.is_some());
-            let show_question_row =
-                i == NEXT && question_count > 0 && capacity > usize::from(selected);
-            let capacity = capacity.saturating_sub(usize::from(show_question_row));
+            // One row per waiting question, naming its item and the key that
+            // answers it; keep at least one row for the selected task.
+            let mut question_rows = if i == NEXT {
+                self.question_rows()
+            } else {
+                Vec::new()
+            };
+            let room = capacity.saturating_sub(usize::from(selected));
+            if question_rows.len() > room.min(QUESTION_ROWS) {
+                let shown = room.min(QUESTION_ROWS).saturating_sub(1);
+                let rest = question_rows.len() - shown;
+                question_rows.truncate(shown);
+                if room > 0 {
+                    question_rows.push(format!("! ほか {rest} 件の問い（! で開き、j/k で順に）"));
+                }
+            }
+            let capacity = capacity.saturating_sub(question_rows.len());
             let offset = if selected {
                 self.selected_row.saturating_sub(capacity.saturating_sub(1))
             } else {
@@ -1374,10 +1457,9 @@ impl Desk {
                         } else {
                             ""
                         },
-                        if item.assignee == "agent" {
+                        // Next Actions holds only the user's turns, so it needs no owner.
+                        if i != NEXT && (item.assignee == "agent" || item.agent_turn) {
                             "AI · "
-                        } else if i == NEXT {
-                            "自分 · "
                         } else {
                             ""
                         },
@@ -1389,14 +1471,9 @@ impl Desk {
                         BASE
                     })
                 });
-            let questions = if show_question_row {
-                vec![
-                    ListItem::new(format!("! 問い ({question_count})"))
-                        .style(Style::new().fg(Color::Rgb(224, 175, 104))),
-                ]
-            } else {
-                Vec::new()
-            };
+            let questions = question_rows
+                .into_iter()
+                .map(|row| ListItem::new(row).style(Style::new().fg(Color::Rgb(224, 175, 104))));
             let items = questions.into_iter().chain(task_items).collect::<Vec<_>>();
             f.render_widget(List::new(items).block(block), rect);
         }
@@ -1411,6 +1488,12 @@ impl Desk {
                 let mut summary =
                     format!("#{}  r{}  担当: {}\n\n{}", x.id, x.revision, who, x.title);
                 let m = &x.planning;
+                if x.agent_turn {
+                    summary.push_str(&format!(
+                        "\n\n## {}の番\n返事か「あなたの番」が届くと、次の行動に戻ります。",
+                        recipient(x)
+                    ));
+                }
                 if let Some(turn) = &m.your_turn {
                     summary.push_str(&format!("\n\n## あなたの番（m で済ませる）\n{turn}"));
                 }
@@ -1520,11 +1603,13 @@ impl Desk {
                     summary.push_str("\n\n## エージェントとの会話");
                     for m in messages {
                         let name = if m.role == "agent" {
-                            "エージェント"
+                            "エージェント".to_owned()
+                        } else if let Some(to) = &m.delivered_to {
+                            format!("自分（{to} に届けた）")
                         } else if m.run_id.is_none() {
-                            "自分（未送信）"
+                            "自分（未送信）".to_owned()
                         } else {
-                            "自分"
+                            "自分".to_owned()
                         };
                         summary.push_str(&format!("\n{name}: {}\n", m.body));
                     }
@@ -1544,7 +1629,7 @@ impl Desk {
         } else if self.questions.is_empty() {
             String::new()
         } else {
-            format!(" ! 問い {}", self.questions.len())
+            format!(" ! 問い {}（! で答える）", self.questions.len())
         };
         let width = usize::from(detail.width.saturating_sub(2).max(1));
         let styles = render::markdown(&title, detail.width.saturating_sub(2));
@@ -1569,10 +1654,19 @@ impl Desk {
             _ if self.picked().is_some() => ("Enter: 指示・返事を書く".into(), false),
             _ => ("タスクを選ぶと入力できます".into(), false),
         };
+        let target = match &self.mode {
+            Mode::Compose(item, _) => Some(item),
+            _ => self.picked(),
+        };
         let caption = if self.demo {
-            " エージェントへ（デモ） "
+            " エージェントへ（デモ） ".to_owned()
+        } else if self.agent_config.is_some() {
+            " エージェントへ（ローカルキュー） ".to_owned()
+        } else if let Some(item) = target {
+            // Without --agent-config the orchestrator forwards it at once.
+            format!(" エージェントへ（{}宛て） ", recipient(item))
         } else {
-            " エージェントへ（ローカルキュー） "
+            " エージェントへ ".to_owned()
         };
         f.render_widget(
             Paragraph::new(reply)
@@ -1652,7 +1746,8 @@ impl Desk {
                         attached.push_str(&format!("\n\n{hook}"));
                     }
                     let bound=q.run_id.filter(|_|matches!(q.kind,questions::Kind::Desk|questions::Kind::Worker)).map(|run|format!("\n実行 #{run} の問い。答えると、そのセッションを再開して送ります（承認ではありません）")).unwrap_or_default();
-                    let content=format!("{}{deadline}{bound}\n\n{}{attached}\n\n{opts}\n\nj/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
+                    let about=self.question_item(q.item_id);
+                    let content=format!("{}{deadline}{bound}\n項目: {about}\n\n{}{attached}\n\n{opts}\n\n番号: 選んで答える　j/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る",q.title,q.body);
                     let width=area.width.min(70);let height=21.min(area.height-2);
                     let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
                     let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));
@@ -1744,11 +1839,20 @@ n / Esc: 拒否　c: 実行を中断")
     }
 }
 
+/// Who a message from "エージェントへ" goes to: the worker named on the first
+/// line of the instructions (`worker: NAME`), else the orchestrator.
+fn recipient(item: &Item) -> String {
+    item.instructions
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("worker:"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace))
+        .map_or_else(|| "窓口".to_owned(), |name| format!("worker {name} "))
+}
+
 fn format_task(item: &Item, today: &str) -> String {
     let mut reasons = planning::review_reasons(&item.planning, &item.box_id, today);
-    if item.planning.your_turn.is_some() {
-        reasons.push("あなたの番");
-    }
     if item.agent_review {
         reasons.push("確認");
     }
@@ -2095,8 +2199,8 @@ mod tests {
     fn compose_is_per_task_and_simulated_send_builds_a_thread() {
         let mut desk = Desk::demo();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        press(&mut desk, '2');
-        desk.selected_row = desk.entries[NEXT]
+        press(&mut desk, '4');
+        desk.selected_row = desk.entries[WAITING]
             .iter()
             .position(|item| item.box_id == "next" && item.assignee == "agent")
             .unwrap();
@@ -2109,7 +2213,10 @@ mod tests {
         desk.key(enter);
         assert!(desk.store.show(id).unwrap().pending_message);
         assert_eq!(desk.store.conversation(id).unwrap().len(), 1);
-        assert!(desk.entries[NEXT].iter().any(|row| row.id == id));
+        // Writing to the agent passes it the turn: the item leaves Next Actions.
+        assert!(desk.store.show(id).unwrap().agent_turn);
+        assert!(!desk.entries[NEXT].iter().any(|row| row.id == id));
+        assert!(desk.entries[WAITING].iter().any(|row| row.id == id));
         desk.tick(Instant::now() + Duration::from_secs(2));
         let row = desk.entries[NEXT]
             .iter()
@@ -2175,8 +2282,8 @@ mod tests {
     #[test]
     fn demo_agent_returns_to_human_review_without_finishing() {
         let mut desk = Desk::demo();
-        press(&mut desk, '2');
-        desk.selected_row = desk.entries[NEXT]
+        press(&mut desk, '4');
+        desk.selected_row = desk.entries[WAITING]
             .iter()
             .position(|item| item.box_id == "next" && item.assignee == "agent")
             .unwrap();
@@ -2294,16 +2401,17 @@ mod tests {
             .filter(|it| matches!(it.box_id.as_str(), "review" | "desk"))
             .count();
         assert!(legacy > 0);
-        let task = desk.entries[1]
+        // An agent's next action waits under Waiting For, not Next Actions.
+        assert!(!desk.entries[NEXT].iter().any(|it| it.assignee == "agent"));
+        let task = desk.entries[WAITING]
             .iter()
-            .find(|it| it.assignee == "agent")
+            .find(|it| it.box_id == "next" && it.assignee == "agent")
             .unwrap()
             .clone();
         let (notice, rx) = review_agent::Notice::test_claude(task.id);
         desk.live_review = Some(notice);
         desk.reload().unwrap();
         assert_eq!(desk.entries[NEXT][0].id, task.id);
-        assert_eq!(desk.entries[NEXT][0].assignee, "me");
         assert!(!desk.entries[INBOX].iter().any(|it| it.id == task.id));
         assert_eq!(
             desk.entries[NEXT]
@@ -2324,8 +2432,9 @@ mod tests {
             approval_server::ReviewDecision::Deny
         );
         assert!(desk.live_review.is_none());
+        assert!(!desk.entries[NEXT].iter().any(|it| it.id == task.id));
         assert_eq!(
-            desk.entries[NEXT]
+            desk.entries[WAITING]
                 .iter()
                 .find(|it| it.id == task.id)
                 .unwrap()
@@ -2627,6 +2736,125 @@ mod tests {
     }
 
     #[test]
+    fn question_rows_name_their_item_and_how_to_answer() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store.add_with_body("Synthetic asked", "", "user").unwrap();
+        let ask = |store: &mut Sqlite, item_id: Option<i64>, title: &str| {
+            let mut q = serde_json::json!({"kind": "worker", "title": title, "body": "b",
+                "choices": [{"id": 1, "label": "A", "recommended": true},
+                            {"id": 2, "label": "B", "recommended": false}]});
+            if let Some(id) = item_id {
+                q["item_id"] = id.into();
+            }
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let first = ask(&mut store, Some(item.id), "Which name");
+        ask(&mut store, None, "Loose one");
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        assert_eq!(
+            desk.question_rows(),
+            [
+                format!("! で答える: #{} Synthetic asked「Which name」", item.id),
+                "! → j×1: 項目なし「Loose one」".to_owned(),
+            ]
+        );
+        // Wide text renders with padding; compare without spaces.
+        let screen = view(&mut desk, 140, 40).concat().replace(' ', "");
+        assert!(!screen.contains("!問い("), "{screen}");
+        assert!(
+            screen.contains(&format!("!で答える:#{}Syntheticasked", item.id)),
+            "{screen}"
+        );
+        assert!(screen.contains("!→j×1:項目なし"), "{screen}");
+        assert!(screen.contains("!問い2（!で答える）"), "{screen}");
+        press(&mut desk, '!');
+        assert_eq!(desk.mode, Mode::Question(first));
+        let popup = view(&mut desk, 140, 40).concat().replace(' ', "");
+        assert!(
+            popup.contains(&format!("項目:#{}Syntheticasked", item.id)),
+            "{popup}"
+        );
+        assert!(popup.contains("番号:選んで答える"), "{popup}");
+    }
+
+    #[test]
+    fn next_actions_hold_only_the_users_turn_and_a_reply_passes_it_at_once() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store.add_with_body("Synthetic bound", "", "user").unwrap();
+        let item = store
+            .move_to(item.id, item.revision, "next", "user")
+            .unwrap();
+        let item = store
+            .instruct(item.id, item.revision, "worker: impl-x\nmore", "agent")
+            .unwrap();
+        let item = store
+            .change_meta(
+                item.id,
+                item.revision,
+                PlanField::YourTurn,
+                "Pick one",
+                "agent",
+            )
+            .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        desk.selected_row = desk.entries[NEXT]
+            .iter()
+            .position(|i| i.id == item.id)
+            .expect("the user's turn is in Next Actions");
+        let screen = view(&mut desk, 120, 40).join("\n");
+        assert!(!screen.contains("自分 ·"), "{screen}");
+        assert!(!screen.contains("あなたの番 ·"), "{screen}");
+
+        desk.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        desk.paste("B にする");
+        desk.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            desk.status.starts_with("worker impl-x へ送りました"),
+            "{}",
+            desk.status
+        );
+        assert!(!desk.entries[NEXT].iter().any(|i| i.id == item.id));
+        assert!(desk.entries[WAITING].iter().any(|i| i.id == item.id));
+        desk.select(WAITING);
+        desk.selected_row = desk.entries[WAITING]
+            .iter()
+            .position(|i| i.id == item.id)
+            .unwrap();
+        let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
+        assert!(screen.contains("自分（未送信）:Bにする"), "{screen}");
+        assert!(screen.contains("workerimpl-xの番"), "{screen}");
+
+        let through = desk.store.conversation(item.id).unwrap()[0].id;
+        assert_eq!(desk.store.deliver(item.id, through, "impl-x").unwrap(), 1);
+        desk.reload().unwrap();
+        let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
+        assert!(
+            screen.contains("自分（impl-xに届けた）:Bにする"),
+            "{screen}"
+        );
+        assert!(!desk.store.show(item.id).unwrap().pending_message);
+
+        // The worker's handback brings the item back to Next Actions.
+        let latest = desk.store.show(item.id).unwrap();
+        desk.store
+            .change_meta(
+                latest.id,
+                latest.revision,
+                PlanField::YourTurn,
+                "Review it",
+                "agent",
+            )
+            .unwrap();
+        desk.reload().unwrap();
+        assert!(desk.entries[NEXT].iter().any(|i| i.id == item.id));
+        assert!(!desk.entries[WAITING].iter().any(|i| i.id == item.id));
+    }
+
+    #[test]
     fn your_turn_shows_in_next_actions_and_done_items_open_read_only() {
         let mut store = Sqlite::demo().unwrap();
         let item = store
@@ -2665,7 +2893,7 @@ mod tests {
             .expect("your turn is in Next Actions");
         assert_eq!(
             format_task(&desk.entries[NEXT][row], &desk.today),
-            "あなたの番 · Synthetic handed back"
+            "Synthetic handed back"
         );
         desk.selected_row = row;
         let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
