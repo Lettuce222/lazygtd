@@ -54,7 +54,10 @@ and ordinary data commands run without an update check.
   27 rows. `1`–`6`, `h`/`l` or Tab/Shift+Tab select a box; `j`/`k`
   select a row (wrapping at the ends); `c` opens an Inbox draft: first line title,
   following lines body. Ctrl+J or Shift+Enter inserts a line (if the terminal
-  distinguishes it); Enter saves. `e` edits the body, `/` filters the current
+  distinguishes it); Enter saves. In every input field the cursor is shown and
+  emacs-style keys edit at it: Ctrl+B/F or Left/Right move, Ctrl+A/E or
+  Home/End go to the line ends, Ctrl+P/N or Up/Down change lines, Ctrl+H/D
+  delete, Ctrl+K/U delete to the line ends, Ctrl+W deletes a word. `e` edits the body, `/` filters the current
   box by title/body, and Ctrl+D/U or Page Down/Up scrolls the detail.
   `f` then a number moves the task; `x`
   marks it done; `r` reloads; `?` shows help; `q` closes help or quits.

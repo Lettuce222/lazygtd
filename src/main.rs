@@ -7,6 +7,7 @@ mod claude_review;
 mod cli;
 mod db_file;
 mod dispatcher;
+mod draft;
 mod local_files;
 mod planning;
 mod pr_watch;
@@ -19,6 +20,7 @@ mod store;
 mod talk;
 mod update;
 
+use draft::Draft;
 #[cfg(test)]
 use store::Sqlite;
 use store::{Item, Store, StoreError};
@@ -43,7 +45,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 
@@ -91,18 +93,18 @@ enum Mode {
     #[default]
     Desk,
     Help,
-    Add(String),
+    Add(Draft),
     Move(Item),
-    Instruct(Item, String),
-    EditBody(Item, String),
-    Filter(String),
-    Compose(Item, String),
-    Plan(Item, String),
+    Instruct(Item, Draft),
+    EditBody(Item, Draft),
+    Filter(Draft),
+    Compose(Item, Draft),
+    Plan(Item, Draft),
     Steps(i64, usize),
-    StepInput(i64, usize, bool, String),
+    StepInput(i64, usize, bool, Draft),
     Question(i64),
     LiveReview,
-    QuestionText(i64, bool, String),
+    QuestionText(i64, bool, Draft),
     SendConfirm(Item, String),
     Artifacts,
     /// Done and archived items, newest first, read-only.
@@ -326,22 +328,12 @@ impl Desk {
             .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
         let newline = !forbidden
             && ((ctrl && !shift && key.code == KeyCode::Char('j')) || (!ctrl && shift && enter));
+        if let Some((draft, limit, multiline)) = self.draft_mut()
+            && draft.edit(key, limit, multiline)
+        {
+            return false;
+        }
         if newline {
-            match &mut self.mode {
-                Mode::QuestionText(_, _, draft)
-                | Mode::StepInput(_, _, false, draft)
-                | Mode::Compose(_, draft)
-                    if draft.len() < 16000 =>
-                {
-                    draft.push('\n')
-                }
-                Mode::Add(draft) | Mode::Instruct(_, draft) | Mode::EditBody(_, draft)
-                    if draft.len() < 32_500 =>
-                {
-                    draft.push('\n')
-                }
-                _ => {}
-            }
             return false;
         }
         if matches!(self.mode, Mode::Desk) && ctrl && !shift && !forbidden {
@@ -422,18 +414,6 @@ impl Desk {
                     }
                     self.result(result);
                 }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c)
-                    if !c.is_control()
-                        && draft.len() + c.len_utf8() <= 32_500
-                        && !key.modifiers.intersects(
-                            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                        ) =>
-                {
-                    draft.push(c);
-                }
                 _ => {}
             },
             Mode::Instruct(item, draft) => match key.code {
@@ -445,10 +425,6 @@ impl Desk {
                     }
                     self.result(result);
                 }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() < 16000 => draft.push(c),
                 _ => {}
             },
             Mode::EditBody(item, draft) => match key.code {
@@ -459,12 +435,6 @@ impl Desk {
                         self.mode = Mode::Desk;
                     }
                     self.result(result);
-                }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() + c.len_utf8() <= 32_000 => {
-                    draft.push(c)
                 }
                 _ => {}
             },
@@ -492,12 +462,6 @@ impl Desk {
                     }
                     self.result(result);
                 }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() + c.len_utf8() <= 8000 => {
-                    draft.push(c)
-                }
                 _ => {}
             },
             Mode::Steps(id, row) => {
@@ -524,9 +488,11 @@ impl Desk {
                         self.mode = Mode::Steps(id, (row + count - 1) % count)
                     }
                     KeyCode::Char('c') => {
-                        self.mode = Mode::StepInput(id, row, false, String::new())
+                        self.mode = Mode::StepInput(id, row, false, Draft::default())
                     }
-                    KeyCode::Char('a') => self.mode = Mode::StepInput(id, row, true, String::new()),
+                    KeyCode::Char('a') => {
+                        self.mode = Mode::StepInput(id, row, true, Draft::default())
+                    }
                     KeyCode::Char('d' | 'x' | 'J' | 'K') if count > 0 => {
                         let mut after = row;
                         let s = &steps[row];
@@ -579,12 +545,6 @@ impl Desk {
                         self.mode = Mode::Steps(id, row);
                     }
                 }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() + c.len_utf8() <= 16000 => {
-                    draft.push(c)
-                }
                 _ => {}
             },
             Mode::Question(id) => {
@@ -632,10 +592,10 @@ impl Desk {
                             questions::Kind::Desk | questions::Kind::Worker | questions::Kind::Send
                         ) =>
                     {
-                        self.mode = Mode::QuestionText(q.id, false, String::new())
+                        self.mode = Mode::QuestionText(q.id, false, Draft::default())
                     }
                     KeyCode::Char('3') if q.kind == questions::Kind::Permission => {
-                        self.mode = Mode::QuestionText(q.id, true, String::new())
+                        self.mode = Mode::QuestionText(q.id, true, Draft::default())
                     }
                     KeyCode::Char(c @ '1'..='9') => {
                         self.answer(q.id, questions::Answer::Choice(c as u8 - b'0'))
@@ -654,12 +614,6 @@ impl Desk {
                         questions::Answer::Text(&msg)
                     };
                     self.answer(id, answer);
-                }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() + c.len_utf8() <= 4000 => {
-                    draft.push(c)
                 }
                 _ => {}
             },
@@ -693,12 +647,6 @@ impl Desk {
                         self.status = err.to_string();
                     }
                 }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() + c.len_utf8() <= 16000 => {
-                    draft.push(c)
-                }
                 _ => {}
             },
             Mode::Filter(draft) => match key.code {
@@ -711,12 +659,6 @@ impl Desk {
                     if let Err(e) = self.reload() {
                         self.status = e.to_string();
                     }
-                }
-                KeyCode::Backspace => {
-                    draft.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && draft.len() + c.len_utf8() <= 500 => {
-                    draft.push(c)
                 }
                 _ => {}
             },
@@ -745,7 +687,7 @@ impl Desk {
                     self.status = "エージェント実行が終わってから終了できます".into()
                 }
                 KeyCode::Char('?') => self.mode = Mode::Help,
-                KeyCode::Char('c') => self.mode = Mode::Add(String::new()),
+                KeyCode::Char('c') => self.mode = Mode::Add(Draft::default()),
                 KeyCode::Enter => {
                     if let Some(item) = self.picked() {
                         if self.selected_box == NEXT
@@ -757,7 +699,7 @@ impl Desk {
                             self.note_visible = false;
                             self.mode = Mode::LiveReview;
                         } else {
-                            self.mode = Mode::Compose(item.clone(), String::new());
+                            self.mode = Mode::Compose(item.clone(), Draft::default());
                         }
                     }
                 }
@@ -768,7 +710,7 @@ impl Desk {
                 }
                 KeyCode::Char('t') => {
                     if let Some(item) = self.picked() {
-                        self.mode = Mode::Plan(item.clone(), String::new());
+                        self.mode = Mode::Plan(item.clone(), Draft::default());
                     }
                 }
                 KeyCode::Char('p') => {
@@ -788,7 +730,7 @@ impl Desk {
                         self.status = "回答待ちの問いはありません".into();
                     }
                 }
-                KeyCode::Char('/') => self.mode = Mode::Filter(self.query.clone()),
+                KeyCode::Char('/') => self.mode = Mode::Filter(self.query.as_str().into()),
                 KeyCode::Esc if !self.query.is_empty() => {
                     self.query.clear();
                     if let Err(e) = self.reload() {
@@ -830,7 +772,7 @@ impl Desk {
                 }
                 KeyCode::Char('e') => {
                     if let Some(item) = self.picked() {
-                        self.mode = Mode::EditBody(item.clone(), item.body.clone());
+                        self.mode = Mode::EditBody(item.clone(), item.body.as_str().into());
                     }
                 }
                 KeyCode::PageDown => {
@@ -860,7 +802,7 @@ impl Desk {
                 }
                 KeyCode::Char('i') => {
                     if let Some(item) = self.picked() {
-                        self.mode = Mode::Instruct(item.clone(), item.instructions.clone());
+                        self.mode = Mode::Instruct(item.clone(), item.instructions.as_str().into());
                     }
                 }
                 KeyCode::Char('s') if self.demo => {
@@ -960,8 +902,9 @@ impl Desk {
         false
     }
 
-    fn paste(&mut self, input: &str) {
-        let (draft, limit, multiline) = match &mut self.mode {
+    /// The draft being typed, its byte limit, and whether it takes newlines.
+    fn draft_mut(&mut self) -> Option<(&mut Draft, usize, bool)> {
+        Some(match &mut self.mode {
             Mode::Add(d) => (d, 32_500, true),
             Mode::EditBody(_, d) => (d, 32_000, true),
             Mode::Instruct(_, d) | Mode::Compose(_, d) => (d, 16_000, true),
@@ -969,16 +912,13 @@ impl Desk {
             Mode::Plan(_, d) => (d, 8000, false),
             Mode::StepInput(_, _, existing, d) => (d, 16000, !*existing),
             Mode::QuestionText(_, _, d) => (d, 4000, true),
-            _ => return,
-        };
-        for c in input.replace("\r\n", "\n").replace('\r', "\n").chars() {
-            if c.is_control() && !(multiline && matches!(c, '\n' | '\t')) {
-                continue;
-            }
-            if draft.len() + c.len_utf8() > limit {
-                break;
-            }
-            draft.push(c);
+            _ => return None,
+        })
+    }
+
+    fn paste(&mut self, input: &str) {
+        if let Some((draft, limit, multiline)) = self.draft_mut() {
+            draft.paste(input, limit, multiline);
         }
     }
 
@@ -1620,16 +1560,12 @@ impl Desk {
         self.detail_scroll = self.detail_scroll.min(self.detail_max);
         f.render_widget(paragraph.scroll((self.detail_scroll, 0)), detail);
         let (reply, active) = match &self.mode {
-            Mode::Compose(_, draft) => (
-                draft
-                    .rsplitn(3, '\n')
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                true,
-            ),
+            Mode::Compose(_, draft) => {
+                let inner = Block::bordered().inner(compose);
+                let (lines, (x, y)) = draft.view(inner.width, inner.height);
+                f.set_cursor_position((inner.x + x, inner.y + y));
+                (Text::from(lines), true)
+            }
             _ if self.picked().is_some() => ("Enter: 指示・返事を書く".into(), false),
             _ => ("タスクを選ぶと入力できます".into(), false),
         };
@@ -1650,35 +1586,47 @@ impl Desk {
             compose,
         );
         let line = match &self.mode {
-            Mode::Compose(_, _) => "Enter: 確定   Ctrl+J / Shift+Enter: 改行   Esc: 取消".into(),
-            Mode::Filter(query) => format!("/{query}   Enter: apply   Esc: cancel"),
-            _ if !self.query.is_empty() => {
-                format!("Filter: {}   / edit   Esc clear   ? help", self.query)
+            Mode::Compose(_, _) => Line::from(
+                "Enter: 確定   Ctrl+J / Shift+Enter: 改行   Ctrl+B/F/A/E: 移動   Esc: 取消",
+            ),
+            Mode::Filter(query) => {
+                let hint = "   Enter: apply   Esc: cancel";
+                let room = footer.width.saturating_sub(1 + hint.len() as u16);
+                let (mut lines, (x, _)) = query.view(room, 1);
+                f.set_cursor_position((footer.x + 1 + x, footer.y + 1));
+                let mut spans = vec![Span::raw("/")];
+                spans.extend(lines.remove(0).spans);
+                spans.push(Span::raw(hint));
+                Line::from(spans)
             }
-            _ => "1-6 box  j/k rows  c add  e body  / filter  ? help  q quit".into(),
+            _ if !self.query.is_empty() => Line::from(format!(
+                "Filter: {}   / edit   Esc clear   ? help",
+                self.query
+            )),
+            _ => Line::from("1-6 box  j/k rows  c add  e body  / filter  ? help  q quit"),
         };
         f.render_widget(
-            Paragraph::new(format!(
-                "{profile}{question_status}  {}\n{line}",
-                self.status
-            ))
+            Paragraph::new(vec![
+                Line::from(format!("{profile}{question_status}  {}", self.status)),
+                line,
+            ])
             .style(Style::new().fg(BLUE).bg(BG)),
             footer,
         );
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
             Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U: scroll\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
-            Mode::Add(draft) => popup(f, area, "Add Inbox item", editor_text(draft,"Enter: add"), 11),
-            Mode::Instruct(_,draft) => popup(f,area,"Agent instructions",editor_text(draft,"Enter: save locally"),11),
-            Mode::EditBody(_,draft)=>popup(f,area,"Edit body",editor_text(draft,"Enter: save"),11),
-            Mode::Plan(_,draft)=>popup(f,area,"項目の情報",format!("due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links= / workspace=\n\n{draft}\n\nEnter: 保存　Esc: 取消"),10),
+            Mode::Add(draft) => editor_popup(f, area, "Add Inbox item", "", draft, &editor_hint("Enter: add", true), 11),
+            Mode::Instruct(_,draft) => editor_popup(f,area,"Agent instructions","",draft,&editor_hint("Enter: save locally", true),11),
+            Mode::EditBody(_,draft)=>editor_popup(f,area,"Edit body","",draft,&editor_hint("Enter: save", true),11),
+            Mode::Plan(_,draft)=>editor_popup(f,area,"項目の情報","due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links= / workspace=\n",draft,"\nEnter: 保存　Esc: 取消",10),
             Mode::Steps(id,row)=>{
                 let steps=self.store.steps(*id).unwrap_or_default();
                 let from=row.saturating_sub(6).min(steps.len().saturating_sub(1));
                 let lines=steps.iter().enumerate().skip(from).take(9).map(|(i,s)|format!("{} [{}] #{} {}",if i==*row{">"}else{" "},s.state,s.id,s.title)).collect::<Vec<_>>().join("\n");
                 popup(f,area,"プロジェクトのステップ",format!("{lines}\n\nc: 作る　a: 既存IDを追加　d: 外す　x: 完了\nJ/K: 順序　j/k: 選択　Esc: 戻る"),16)
             }
-            Mode::StepInput(_,_,existing,draft)=>popup(f,area,if *existing {"追加するタスクID"}else{"ステップを作る"},editor_text(draft,"Enter: 追加"),11),
+            Mode::StepInput(_,_,existing,draft)=>editor_popup(f,area,if *existing {"追加するタスクID"}else{"ステップを作る"},"",draft,&editor_hint("Enter: 追加", !*existing),11),
             Mode::Question(id)=>{
                 if let Some(q)=self.questions.iter().find(|q|q.id==*id){
                     let deadline=q.deadline.map(|d|format!("　残り{}秒",d.saturating_sub(questions::now()))).unwrap_or_default();
@@ -1790,7 +1738,7 @@ n / Esc: 拒否　c: 実行を中断")
                 };
                 popup(f,area,"外部送信の確認",message,height);
             }
-            Mode::QuestionText(_,_,draft)=>popup(f,area,"問いへの回答",editor_text(draft,"Enter: 記録"),11),
+            Mode::QuestionText(_,_,draft)=>editor_popup(f,area,"問いへの回答","",draft,&editor_hint("Enter: 記録", true),11),
             Mode::Move(item) => popup(f, area, "Move item", format!("#{}: {}\n1 Inbox  2 次の行動  3 プロジェクト\n4 連絡待ち  5 いつか  6 資料\n9: カレンダーに入れる（次の行動）\nEsc: cancel", item.id, item.title), 8),
         }
     }
@@ -1814,15 +1762,43 @@ fn format_task(item: &Item, today: &str) -> String {
     }
 }
 
-fn editor_text(draft: &str, action: &str) -> String {
-    let preview = draft
-        .rsplitn(6, '\n')
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{preview}\n\n{action}  Ctrl+J / Shift+Enter: newline  Esc: cancel")
+fn editor_hint(action: &str, multiline: bool) -> String {
+    if multiline {
+        format!("\n{action}  Ctrl+J / Shift+Enter: newline  Esc: cancel")
+    } else {
+        format!("\n{action}  Esc: cancel")
+    }
+}
+
+/// A popup with fixed `head` and `foot` lines around an editable draft, with
+/// the terminal cursor at the draft's cursor.
+fn editor_popup(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    head: &str,
+    draft: &Draft,
+    foot: &str,
+    height: u16,
+) {
+    let rect = popup_rect(area, height);
+    let block = Block::bordered().title(title);
+    let inner = block.inner(rect);
+    let head: Vec<Line> = head.lines().map(Line::from).collect();
+    let foot: Vec<Line> = foot.lines().map(Line::from).collect();
+    let rows = inner
+        .height
+        .saturating_sub((head.len() + foot.len()) as u16)
+        .max(1);
+    let (mut body, (x, y)) = draft.view(inner.width, rows);
+    body.resize(usize::from(rows), Line::default());
+    let top = head.len() as u16;
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new([head, body, foot].concat()).block(block),
+        rect,
+    );
+    f.set_cursor_position((inner.x + x, inner.y + top + y));
 }
 
 fn sidebar_collapsed(index: usize, selected: usize) -> bool {
@@ -1852,14 +1828,18 @@ fn sidebar_slots(sidebar: Rect, selected: usize) -> [Rect; BOXES.len()] {
     })
 }
 
-fn popup(f: &mut Frame, area: Rect, title: &str, body: String, height: u16) {
+fn popup_rect(area: Rect, height: u16) -> Rect {
     let width = area.width.min(64);
-    let rect = Rect::new(
+    Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
         width,
         height,
-    );
+    )
+}
+
+fn popup(f: &mut Frame, area: Rect, title: &str, body: String, height: u16) {
+    let rect = popup_rect(area, height);
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(body)
@@ -1976,7 +1956,7 @@ fn tui(
                             if matches!(result, Err(StoreError::Stale { .. }))
                                 && let Ok(latest) = desk.store.show(item.id)
                             {
-                                desk.mode = Mode::EditBody(latest, body);
+                                desk.mode = Mode::EditBody(latest, body.into());
                                 desk.status =
                                     "同時更新があり、外部エディタの編集内容を下書きに保持しました"
                                         .into();
@@ -2023,6 +2003,92 @@ mod tests {
         (0..height)
             .map(|y| (0..width).map(|x| b[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    #[test]
+    fn reply_field_shows_the_cursor_moves_it_and_breaks_lines_at_once() {
+        let mut desk = Desk::demo();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        press(&mut desk, '2');
+        desk.key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(desk.mode, Mode::Compose(..)));
+        for ch in "あいう".chars() {
+            press(&mut desk, ch);
+        }
+        desk.key(ctrl('b'));
+        desk.key(ctrl('b'));
+        press(&mut desk, 'X');
+        desk.key(ctrl('f'));
+        desk.key(key(KeyCode::Left, KeyModifiers::NONE));
+        desk.key(key(KeyCode::Right, KeyModifiers::NONE));
+        press(&mut desk, 'Y');
+        desk.key(ctrl('a'));
+        press(&mut desk, '<');
+        desk.key(ctrl('e'));
+        desk.key(ctrl('j'));
+        let Mode::Compose(_, draft) = &desk.mode else {
+            panic!("left the reply field");
+        };
+        assert_eq!(draft.as_str(), "<あXいYう\n");
+
+        // The new line is on screen right away, with the cursor on it.
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| desk.draw(frame)).unwrap();
+        let screen: Vec<String> = {
+            let b = term.backend().buffer();
+            (0..30)
+                .map(|y| (0..100).map(|x| b[(x, y)].symbol()).collect())
+                .collect()
+        };
+        let row = screen
+            .iter()
+            .position(|line| line.contains("<あ Xい Yう"))
+            .unwrap_or_else(|| panic!("{}", screen.join("\n")));
+        let column = screen[row].find('<').unwrap();
+        let cursor = term.get_cursor_position().unwrap();
+        assert_eq!(usize::from(cursor.y), row + 1);
+        assert_eq!(usize::from(cursor.x), screen[row][..column].chars().count());
+
+        press(&mut desk, 'Z');
+        let Mode::Compose(_, draft) = &desk.mode else {
+            panic!("left the reply field");
+        };
+        assert_eq!(draft.as_str(), "<あXいYう\nZ");
+        // Ctrl keys that edit the draft do not leak to the desk.
+        desk.key(ctrl('d'));
+        desk.key(ctrl('u'));
+        assert!(matches!(desk.mode, Mode::Compose(..)));
+    }
+
+    #[test]
+    fn other_input_fields_take_the_same_editing_keys() {
+        let mut desk = Desk::demo();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        press(&mut desk, 'c');
+        for ch in "ac".chars() {
+            press(&mut desk, ch);
+        }
+        desk.key(ctrl('b'));
+        press(&mut desk, 'b');
+        desk.key(ctrl('e'));
+        desk.key(ctrl('j'));
+        press(&mut desk, 'd');
+        assert_eq!(desk.mode, Mode::Add("abc\nd".into()));
+        let text = view(&mut desk, 100, 30).join("\n");
+        assert!(text.contains("abc") && text.contains("│d"));
+        desk.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut desk, '/');
+        for ch in "xz".chars() {
+            press(&mut desk, ch);
+        }
+        desk.key(ctrl('b'));
+        press(&mut desk, 'y');
+        desk.key(ctrl('j'));
+        let Mode::Filter(query) = &desk.mode else {
+            panic!("left the filter");
+        };
+        assert_eq!(query.as_str(), "xyz");
     }
 
     #[test]
