@@ -221,6 +221,12 @@ pub trait Store {
     fn background_runs(&self) -> Result<Vec<crate::background::Run>>;
     fn background_run(&self, id: i64, run: i64) -> Result<Option<crate::background::Run>>;
     fn mark_cleaned(&mut self, run: i64) -> Result<()>;
+    /// Queue one message on the dispatcher item listing the inbox items it
+    /// was not told about yet, and remember them. None when there are none.
+    fn queue_dispatch(&mut self, dispatcher: i64) -> Result<Option<(Item, Vec<i64>)>>;
+    /// The latest confirmed native session of an item for this provider and
+    /// workspace, so a dispatcher keeps one conversation.
+    fn item_session(&self, id: i64, provider: &str, workspace: &str) -> Result<Option<String>>;
     fn progress(&mut self, run: i64, event: &str) -> Result<()>;
     fn finish_run(&mut self, run: i64, state: &str, result: &str) -> Result<()> {
         self.finish_run_scoped(run, state, result, None)
@@ -613,7 +619,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=10) => {}
+            (APP_ID, 1..=11) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -647,7 +653,10 @@ impl Sqlite {
         }
         if ver < 10 {
             tx.execute_batch(questions::V10)?;
-            tx.pragma_update(None, "user_version", 10)?;
+        }
+        if ver < 11 {
+            tx.execute_batch(crate::dispatcher::SCHEMA)?;
+            tx.pragma_update(None, "user_version", 11)?;
         }
         tx.commit()?;
         if file {
@@ -1545,6 +1554,44 @@ impl Store for Sqlite {
         crate::background::mark_cleaned(&self.0, run)
     }
 
+    fn queue_dispatch(&mut self, dispatcher: i64) -> Result<Option<(Item, Vec<i64>)>> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let item = show(&tx, dispatcher)?;
+        crate::dispatcher::check_dispatcher(&item)?;
+        let unseen = crate::dispatcher::unseen(&tx, dispatcher)?;
+        if unseen.is_empty() {
+            return Ok(None);
+        }
+        // Remember the items even while the dispatcher runs, so a later
+        // check does not repeat them; the message waits for the next run.
+        talk::user(&tx, dispatcher, &crate::dispatcher::message(&unseen))?;
+        tx.execute(
+            "UPDATE item SET revision=revision+1 WHERE id=?",
+            [dispatcher],
+        )?;
+        let item = show(&tx, dispatcher)?;
+        record(&tx, &item, "message", "system:dispatch")?;
+        let ids = unseen.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        crate::dispatcher::mark_seen(&tx, dispatcher, &ids)?;
+        tx.commit()?;
+        Ok(Some((item, ids)))
+    }
+
+    fn item_session(&self, id: i64, provider: &str, workspace: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT s.native_session FROM agent_session_run s JOIN agent_run a ON a.id=s.run_id
+                 WHERE a.item_id=? AND a.provider=? AND s.workspace=? AND s.native_session IS NOT NULL
+                 ORDER BY s.run_id DESC LIMIT 1",
+                params![id, provider, workspace],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     fn progress(&mut self, run: i64, event: &str) -> Result<()> {
         self.0.execute(
             "UPDATE agent_run SET activity=? WHERE id=? AND state='running'",
@@ -1612,7 +1659,7 @@ mod tests {
             .unwrap();
         let run = old.start_run(item.id, item.revision, "demo").unwrap();
         old.finish_run(run, "review", "local reply").unwrap();
-        old.0.execute_batch(&format!("DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
+        old.0.execute_batch(&format!("DROP TABLE dispatch_seen; DROP TABLE local_question; {} DROP TABLE agent_background; DROP TABLE agent_session_run; DROP TABLE agent_session_binding; ALTER TABLE item DROP COLUMN archived; PRAGMA user_version=5;", questions::SCHEMA)).unwrap();
         let migrated = Sqlite::init(old.0, false).unwrap();
         assert_eq!(migrated.show(item.id).unwrap().body, "local body");
         let prior = migrated.latest_run(item.id).unwrap().unwrap();
@@ -1776,7 +1823,8 @@ mod tests {
         let item = old.move_to(item.id, item.revision, "next", "user").unwrap();
         old.0
             .execute_batch(&format!(
-                "DROP TABLE local_question;
+                "DROP TABLE dispatch_seen;
+                 DROP TABLE local_question;
                  {}
                  DROP TABLE agent_background;
                  ALTER TABLE item DROP COLUMN archived;

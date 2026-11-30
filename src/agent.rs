@@ -262,6 +262,9 @@ struct ConfigFile {
     #[serde(default)]
     workspaces: Vec<WorkspaceFile>,
     on_approval: Option<PathBuf>,
+    dispatcher_item: Option<i64>,
+    #[serde(default)]
+    dispatcher_auto: bool,
 }
 
 #[derive(Deserialize)]
@@ -305,6 +308,10 @@ pub struct Config {
     default_workspace: PathBuf,
     /// Called when an approval or send question is approved in the TUI.
     on_approval: Option<PathBuf>,
+    /// The item that is told about new inbox items, and whether the TUI
+    /// sends without the confirmation screen.
+    dispatcher_item: Option<i64>,
+    dispatcher_auto: bool,
     workspaces: Vec<Candidate>,
     /// Set once the configuration is resolved for an item.
     workspace_name: Option<String>,
@@ -684,6 +691,18 @@ impl Config {
                 Ok(path)
             })
             .transpose()?;
+        if let Some(id) = config.dispatcher_item {
+            if id < 1 {
+                return Err("dispatcher_item must be an item ID".into());
+            }
+            if config.mode != LaunchMode::Trusted || config.session_mode != SessionMode::Persist {
+                return Err(
+                    "dispatcher_item requires mode: trusted and session_mode: persist".into(),
+                );
+            }
+        } else if config.dispatcher_auto {
+            return Err("dispatcher_auto requires dispatcher_item".into());
+        }
         let rules_file = config.rules_file.as_deref().map(rules_file).transpose()?;
         let config = Self {
             provider: config.provider,
@@ -703,6 +722,8 @@ impl Config {
             claude_home,
             default_workspace: workspace.clone(),
             on_approval,
+            dispatcher_item: config.dispatcher_item,
+            dispatcher_auto: config.dispatcher_auto,
             workspaces,
             workspace_name: None,
             worktree: None,
@@ -899,6 +920,14 @@ impl Config {
         cmd
     }
 
+    pub fn dispatcher_item(&self) -> Option<i64> {
+        self.dispatcher_item
+    }
+
+    pub fn dispatcher_auto(&self) -> bool {
+        self.dispatcher_auto
+    }
+
     pub fn on_approval(&self) -> Option<&Path> {
         self.on_approval.as_deref()
     }
@@ -923,9 +952,26 @@ impl Config {
     }
 }
 
+/// The configuration a launch for this item uses: its workspace, and for
+/// the dispatcher item the session it used last, so it keeps one
+/// conversation unless `resume_session` names one.
+pub fn resolve(store: &dyn Store, item: &Item, config: &Config) -> Result<Config> {
+    let resolved = config.for_item(item)?;
+    if resolved.dispatcher_item == Some(item.id) && resolved.resume_session.is_none() {
+        let workspace = resolved
+            .workspace
+            .to_str()
+            .ok_or("native session workspace must be valid Unicode")?;
+        if let Some(native) = store.item_session(item.id, resolved.provider.name(), workspace)? {
+            return resolved.resuming(&native);
+        }
+    }
+    Ok(resolved)
+}
+
 pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
     let item = store.show(id)?;
-    let config = &config.for_item(&item)?;
+    let config = &resolve(store, &item, config)?;
     if let Some(scope) = config.session_request()? {
         store.check_session(id, config.provider.name(), scope)?;
     }
@@ -945,6 +991,7 @@ pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
             })),
             "rules_file": config.rules_file, "inherit_env": config.inherit_env,
             "session_mode": config.session_mode, "resume_session": config.resume_session,
+            "dispatcher_item": config.dispatcher_item,
             "background": config.background, "max_parallel": config.background.then_some(config.max_parallel),
             "history_warning": config.history_warning()
         }))?
@@ -976,7 +1023,7 @@ pub fn run_verified(
     config: &Config,
     expected: Option<&str>,
 ) -> Result<Option<crate::store::AgentRun>> {
-    let config = &config.for_item(&store.show(id)?)?;
+    let config = &resolve(store, &store.show(id)?, config)?;
     if let Some(expected) = expected
         && store.agent_prompt(id)? != expected
     {
@@ -1043,6 +1090,20 @@ fn foreground(
         }
     }
     Ok(store.latest_run(id)?)
+}
+
+/// Queue the dispatcher's message about new inbox items, without sending.
+pub fn dispatch_queue(store: &mut dyn Store, config: &Config) -> Result<serde_json::Value> {
+    let dispatcher = config
+        .dispatcher_item
+        .ok_or("the configuration has no dispatcher_item")?;
+    Ok(match store.queue_dispatch(dispatcher)? {
+        Some((item, items)) => serde_json::json!({
+            "dispatcher": dispatcher, "revision": item.revision, "items": items,
+            "prompt": store.agent_prompt(dispatcher)?,
+        }),
+        None => serde_json::json!({"dispatcher": dispatcher, "items": []}),
+    })
 }
 
 /// Deliver the answer to a run's desk or worker question by resuming the
