@@ -93,6 +93,18 @@ check; `lazygtd update` switches it back to the newest release.
   starts tmux's copy mode in lazygtd's pane, and Shift+drag selects with the
   outer terminal instead (across panes). `M` turns the mouse off and on again
   for the session, giving drags back to the terminal or tmux.
+  While the TUI has the mouse, the terminal no longer opens links (Ghostty
+  stops looking for them, so Cmd+click does nothing), so a click on a link in
+  Details opens it here: on its label or its address, for Markdown links,
+  `<...>` links and bare `http(s)://` and `file://` URLs. Web pages go to the
+  OS opener (`open`, `xdg-open`). A `file://` Markdown file opens in `leaf
+  --watch` when `leaf` is on `PATH`, other text in the editor
+  (`$LAZYGTD_EDITOR`, `$EDITOR`, or `nvim`, at the line of a `#L12`
+  fragment), both in a 90% tmux popup inside tmux and otherwise in this
+  terminal until the viewer quits. Folders and files that are not text go to
+  the OS opener (Finder on macOS); a bundle such as `.app` is only revealed,
+  and an executable that is not text is not opened. Other schemes are not
+  opened.
   See the [Japanese demo walkthrough](docs/spec-progress.md).
 
 ```text

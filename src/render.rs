@@ -14,6 +14,53 @@ const CODE: Style = Style::new().fg(Color::Rgb(158, 206, 106));
 /// control character from the input is emitted. Tables use visible columns,
 /// not bytes or scalar counts, and wrap cells independently.
 pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
+    markdown_links(source, inner_width, &mut Links::default())
+}
+
+/// How link targets are drawn. By default a link is accented like any URL.
+/// A tagging pass instead gives each link its own colour in the same layout,
+/// so a cell of that drawing tells which link was under a click.
+#[derive(Default)]
+pub(crate) struct Links {
+    tagged: Option<Vec<String>>,
+}
+
+impl Links {
+    pub(crate) fn tagging() -> Self {
+        Links {
+            tagged: Some(Vec::new()),
+        }
+    }
+
+    /// The link a cell drawn by a tagging pass belongs to.
+    pub(crate) fn target(&self, fg: Color) -> Option<&str> {
+        match (fg, &self.tagged) {
+            (Color::Indexed(i), Some(urls)) => urls.get(usize::from(i)).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    /// How a link to `url` draws its label and its target.
+    fn styles(&mut self, url: &str, base: Style) -> (Style, Style) {
+        let Some(urls) = &mut self.tagged else {
+            return (base, base.patch(ACCENT));
+        };
+        // 256 links fit in the indexed palette; later ones are not clickable.
+        let Ok(tag) = u8::try_from(urls.len()) else {
+            return (base, base.patch(ACCENT));
+        };
+        urls.push(url.to_owned());
+        let style = base.fg(Color::Indexed(tag));
+        (style, style)
+    }
+}
+
+/// `markdown`, with links drawn as `links` says.
+pub(crate) fn markdown_links(
+    source: &str,
+    inner_width: u16,
+    links: &mut Links,
+) -> Vec<Line<'static>> {
     let source: String = source
         .chars()
         .filter(|&c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -61,7 +108,7 @@ pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
                 table.push(row);
                 index += 1;
             }
-            render_table(&table, &alignments, inner_width.into(), &mut out);
+            render_table(&table, &alignments, inner_width.into(), &mut out, links);
             continue;
         }
         let trim = line.trim_start();
@@ -69,7 +116,7 @@ pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
             && (1..=6).contains(&prefix.len())
             && prefix.bytes().all(|b| b == b'#')
         {
-            out.push(Line::from(styled_inline(rest.trim(), HEADING)));
+            out.push(Line::from(styled_inline(rest.trim(), HEADING, links)));
         } else if !trim.is_empty()
             && lines.get(index + 1).is_some_and(|next| {
                 let next = next.trim();
@@ -77,7 +124,7 @@ pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
                     && (next.bytes().all(|b| b == b'=') || next.bytes().all(|b| b == b'-'))
             })
         {
-            out.push(Line::from(styled_inline(trim, HEADING)));
+            out.push(Line::from(styled_inline(trim, HEADING, links)));
             index += 1;
         } else if line.starts_with("    ") || line.starts_with('\t') {
             let text = line
@@ -87,10 +134,10 @@ pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
             out.push(Line::styled(text.replace('\t', "    "), CODE));
         } else if let Some((prefix, rest)) = list_item(line) {
             let mut spans = vec![Span::styled(prefix, ACCENT)];
-            spans.extend(styled_inline(rest, Style::default()));
+            spans.extend(styled_inline(rest, Style::default(), links));
             out.push(Line::from(spans));
         } else {
-            out.push(Line::from(styled_inline(line, Style::default())));
+            out.push(Line::from(styled_inline(line, Style::default(), links)));
         }
         index += 1;
     }
@@ -119,7 +166,11 @@ const AGENT_NAME: Style = Style::new()
 /// and blue on a raised background for the user, thin and green for the agent),
 /// and a blank row separates messages. Rows are wrapped here, not by the
 /// paragraph, so a wrapped row keeps its bar and its background.
-pub(crate) fn conversation(turns: &[Turn<'_>], inner_width: u16) -> Vec<Line<'static>> {
+pub(crate) fn conversation(
+    turns: &[Turn<'_>],
+    inner_width: u16,
+    links: &mut Links,
+) -> Vec<Line<'static>> {
     let width = usize::from(inner_width);
     let body_width = width.saturating_sub(2).max(1);
     let mut out = Vec::new();
@@ -140,8 +191,12 @@ pub(crate) fn conversation(turns: &[Turn<'_>], inner_width: u16) -> Vec<Line<'st
         } else {
             AGENT_NAME
         };
-        let header = Line::from(styled_inline(turn.label, name));
-        let body = markdown(turn.body, u16::try_from(body_width).unwrap_or(u16::MAX));
+        let header = Line::from(styled_inline(turn.label, name, links));
+        let body = markdown_links(
+            turn.body,
+            u16::try_from(body_width).unwrap_or(u16::MAX),
+            links,
+        );
         for line in std::iter::once(header).chain(body) {
             for (used, spans) in wrap_cell(&line, body_width) {
                 let mut row = vec![bar.clone()];
@@ -218,13 +273,14 @@ fn push(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     }
 }
 
-fn styled_inline(mut input: &str, base: Style) -> Vec<Span<'static>> {
+fn styled_inline(mut input: &str, base: Style, links: &mut Links) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     while !input.is_empty() {
         // Skip the common non-Markdown region in one pass.
         let size = input
             .find(['`', '[', '<', '\\', '\t'])
-            .unwrap_or(input.len());
+            .unwrap_or(input.len())
+            .min(bare_url_start(input).unwrap_or(input.len()));
         if size != 0 {
             push(&mut spans, &input[..size], base);
             input = &input[size..];
@@ -250,16 +306,23 @@ fn styled_inline(mut input: &str, base: Style) -> Vec<Span<'static>> {
             input = &input[n..];
             continue;
         }
+        if let Some(end) = bare_url(input) {
+            let (_, target) = links.styles(&input[..end], base);
+            push(&mut spans, &input[..end], target);
+            input = &input[end..];
+            continue;
+        }
         if input.starts_with('[')
             && let Some((end, label, url)) = link(input)
         {
+            let (shown, target) = links.styles(url, base);
             if label != url {
-                push(&mut spans, label, base);
-                push(&mut spans, " (", base);
-                push(&mut spans, url, base.patch(ACCENT));
-                push(&mut spans, ")", base);
+                push(&mut spans, label, shown);
+                push(&mut spans, " (", shown);
+                push(&mut spans, url, target);
+                push(&mut spans, ")", shown);
             } else {
-                push(&mut spans, url, base.patch(ACCENT));
+                push(&mut spans, url, target);
             }
             input = &input[end..];
             continue;
@@ -269,7 +332,8 @@ fn styled_inline(mut input: &str, base: Style) -> Vec<Span<'static>> {
             && input.as_bytes().get(end + 1) == Some(&b'>')
             && (input[1..end + 1].contains("://") || input[1..end + 1].starts_with("mailto:"))
         {
-            push(&mut spans, &input[1..end + 1], base.patch(ACCENT));
+            let (_, target) = links.styles(&input[1..end + 1], base);
+            push(&mut spans, &input[1..end + 1], target);
             input = &input[end + 2..];
             continue;
         }
@@ -283,6 +347,57 @@ fn styled_inline(mut input: &str, base: Style) -> Vec<Span<'static>> {
         input = &input[n..];
     }
     spans
+}
+
+/// Schemes a bare URL in text starts with.
+const BARE_SCHEMES: [&str; 3] = ["https://", "http://", "file://"];
+
+/// Where the first bare URL in `s` starts, if one follows a non-word character.
+fn bare_url_start(s: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = s[from..].find("://").map(|i| from + i) {
+        for scheme in BARE_SCHEMES {
+            let len = scheme.len() - 3;
+            if i >= len
+                && s.is_char_boundary(i - len)
+                && s[i - len..].starts_with(scheme)
+                && !s[..i - len]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && bare_url(&s[i - len..]).is_some()
+            {
+                return Some(i - len);
+            }
+        }
+        from = i + 3;
+    }
+    None
+}
+
+/// The length of the bare URL `s` starts with: ASCII up to a space or a
+/// delimiter, without trailing punctuation or an unbalanced `)`.
+fn bare_url(s: &str) -> Option<usize> {
+    let scheme = BARE_SCHEMES.iter().find(|p| s.starts_with(**p))?;
+    let mut end = s
+        .find(|c: char| !c.is_ascii_graphic() || matches!(c, '<' | '>' | '"' | '`'))
+        .unwrap_or(s.len());
+    while end > scheme.len() {
+        let url = &s[..end];
+        let last = url.as_bytes()[end - 1];
+        let unbalanced = last == b')' && url.matches(')').count() > url.matches('(').count();
+        if unbalanced
+            || matches!(
+                last,
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*' | b'_'
+            )
+        {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    (end > scheme.len()).then_some(end)
 }
 
 fn closing_ticks(mut s: &str, n: usize) -> Option<usize> {
@@ -422,6 +537,7 @@ fn render_table(
     alignments: &[Align],
     width: usize,
     out: &mut Vec<Line<'static>>,
+    links: &mut Links,
 ) {
     let n = alignments.len();
     let formatted: Vec<Vec<Line<'static>>> = rows
@@ -433,6 +549,7 @@ fn render_table(
                     Line::from(styled_inline(
                         s,
                         if i == 0 { HEADING } else { Style::default() },
+                        links,
                     ))
                 })
                 .collect()
@@ -597,6 +714,38 @@ mod tests {
     }
 
     #[test]
+    fn bare_urls_are_links_without_their_trailing_punctuation() {
+        let mut links = Links::tagging();
+        let lines = markdown_links(
+            "見て https://example.invalid/a_(b)). と file:///tmp/x.md、xhttps://no と http://",
+            80,
+            &mut links,
+        );
+        assert_eq!(
+            text(&lines[0]),
+            "見て https://example.invalid/a_(b)). と file:///tmp/x.md、xhttps://no と http://"
+        );
+        let tagged: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter_map(|s| Some((links.target(s.style.fg?)?, s.content.as_ref())))
+            .collect();
+        assert_eq!(
+            tagged,
+            [
+                (
+                    "https://example.invalid/a_(b)",
+                    "https://example.invalid/a_(b)"
+                ),
+                ("file:///tmp/x.md", "file:///tmp/x.md"),
+            ]
+        );
+        // Drawn plainly, links are accented and nothing is tagged.
+        let plain = markdown("<https://example.invalid/>", 80);
+        assert_eq!(plain[0].spans[0].style, ACCENT);
+    }
+
+    #[test]
     fn fence_protects_markdown_and_multiple_links_show_destinations() {
         let input = "# 手順\n- [ ] [検索](https://example.invalid/a_(b) \"タイトル\") と <https://example.invalid/b>\n\n~~~sh\n# コメント\n[not a link](file:///tmp/x)\n~~~\n\u{1b}完了";
         let lines = markdown(input, 80);
@@ -683,7 +832,7 @@ mod tests {
                 body: "- 一つ目\n\n済み",
             },
         ];
-        let lines = conversation(&turns, 16);
+        let lines = conversation(&turns, 16, &mut Links::default());
         let rows: Vec<_> = lines.iter().map(text).collect();
         assert_eq!(
             rows,
