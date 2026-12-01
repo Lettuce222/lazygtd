@@ -78,11 +78,22 @@ check; `lazygtd update` switches it back to the newest release.
   Finished items are available from the CLI, not shown in active TUI boxes.
   `Enter` focuses the instruction/reply box, `p` manages project steps, `t`
   edits planning fields, `!` opens questions, and `o` shows artifacts.
-  Waiting questions sit at the top of Next Actions, one row each, with the key
-  that opens them and the item they are about (`! で答える: #12 題名「問い」`;
-  later ones say how many `j` to press after `!`).
-  The mouse works too: a click picks the box or row under it, opens a
-  question row or the reply box, puts the cursor where an input field is
+  Waiting questions sit at the top of Next Actions, one highlighted row each,
+  with their kind and the item they are about (`◆ 承認の問い: #12 題名「問い」`).
+  `j`/`k` stop on them like on tasks, and Next Actions opens on the first one.
+  Details then shows the whole question, and it is answered in place:
+  `y` approves (approval, send, permission) or picks the recommended choice
+  (desk, worker); `n` pressed twice declines (the first `n` only asks again,
+  any other key takes it back); `o` writes the answer (a reason for a
+  permission, a requested change for a send; approvals take no text);
+  `Enter` or `!` opens the question popup to pick any choice by number.
+  For an approval, send or permission, `y` answers only once Details has
+  shown the question down to its last line (`Space`, `PgDn`, `Ctrl+D` or the
+  wheel); before that it says to read on. With three or more choices, `n`
+  has nothing to pick, so `Enter` opens the popup. Number keys keep switching
+  boxes.
+  The mouse works too: a click picks the box or row under it, focuses a
+  question row (only a key answers it), opens the reply box, puts the cursor where an input field is
   clicked, and picks rows or choices in the steps, done-items and move
   popups. The wheel scrolls Details (or the question on top) and moves the
   selection in a list. A click outside an open popup does nothing, and a

@@ -73,8 +73,6 @@ const DISPLAY_BOX_IDS: [&str; BOXES.len()] = [
 const INBOX: usize = 0;
 const NEXT: usize = 1;
 const WAITING: usize = 3;
-/// At most this many question rows sit above Next Actions.
-const QUESTION_ROWS: usize = 3;
 /// The width of most popups.
 const POPUP_WIDTH: u16 = 64;
 /// The size of the large popups (Add Inbox item, a question and its typed
@@ -136,7 +134,9 @@ enum Mode {
     StepInput(i64, usize, bool, Draft),
     Question(i64),
     LiveReview,
-    QuestionText(i64, bool, Draft),
+    /// A typed answer: the question, whether it is a permission's reason,
+    /// whether Esc goes back to the question popup, and the text.
+    QuestionText(i64, bool, bool, Draft),
     SendConfirm(Item, String),
     Artifacts,
     /// Done and archived items, newest first, read-only.
@@ -151,11 +151,15 @@ const AGENT_POLL: Duration = Duration::from_secs(5);
 /// Rows one notch of the mouse wheel scrolls Details or a question.
 const WHEEL_ROWS: u16 = 3;
 
-/// What a question row in Next Actions opens when clicked.
+/// What a row of a box list is, for a click on it.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum QuestionRow {
+enum RowTarget {
+    /// A live approval: a click opens it.
     LiveReview,
+    /// A waiting question in Next Actions: a click focuses it.
     Question(i64),
+    /// The task at this index of the box.
+    Item(usize),
 }
 
 /// Where the last frame drew what a click can land on, so a mouse event
@@ -163,8 +167,8 @@ enum QuestionRow {
 #[derive(Default)]
 struct Hits {
     boxes: [Rect; BOXES.len()],
-    /// Per box: what each question row opens, and the first task row shown.
-    lists: [(Vec<QuestionRow>, usize); BOXES.len()],
+    /// Per box: what each row inside its border is.
+    lists: [Vec<RowTarget>; BOXES.len()],
     detail: Rect,
     /// What Details showed, to find the link under a click.
     detail_text: DetailText,
@@ -184,10 +188,17 @@ struct DetailText {
     title: String,
     /// Per message: whether the user wrote it, who, and what.
     turns: Vec<(bool, String, String)>,
+    /// A focused question, drawn instead of an item: lines as they are.
+    question: Option<Vec<Line<'static>>>,
 }
 
 impl DetailText {
     fn paragraph(&self, width: u16, links: &mut render::Links) -> Paragraph<'static> {
+        if let Some(lines) = &self.question {
+            return Paragraph::new(lines.clone())
+                .style(BASE)
+                .wrap(Wrap { trim: false });
+        }
         let mut styles = render::markdown_links(&self.title, width, links);
         if !self.turns.is_empty() {
             let turns: Vec<_> = self
@@ -211,7 +222,7 @@ impl DetailText {
     /// scrolled by `scroll` rows. Details is drawn again with each link in
     /// its own colour, wrapped the same way, and the cell's colour names it.
     fn link_at(&self, width: u16, height: u16, scroll: u16, (x, y): (u16, u16)) -> Option<String> {
-        if x >= width || y >= height {
+        if x >= width || y >= height || self.question.is_some() {
             return None;
         }
         let mut links = render::Links::tagging();
@@ -267,6 +278,16 @@ struct Desk {
     question_page: u16,
     /// 1 was pressed on an approval not read to its end yet.
     question_nudged: bool,
+    /// The question focused in Next Actions (answered there with y/n/o),
+    /// and its place in the list, to focus the next one once it is answered.
+    focused_question: Option<i64>,
+    focus_slot: usize,
+    /// The focused question Details has shown down to its last line.
+    question_read: Option<i64>,
+    /// y was pressed on the focused question before it was read to its end.
+    inline_nudged: bool,
+    /// n was pressed once on this question; a second n answers it.
+    pending_no: Option<i64>,
     /// Advances once per redraw tick so the "being handled" mark spins.
     spin: usize,
     /// Whether the TUI asks the terminal for clicks and the wheel. Off lets
@@ -332,6 +353,11 @@ impl Desk {
             question_end: u16::MAX,
             question_page: QUESTION_PAGE,
             question_nudged: false,
+            focused_question: None,
+            focus_slot: 0,
+            question_read: None,
+            inline_nudged: false,
+            pending_no: None,
             mouse: true,
             hits: Hits::default(),
             open: Vec::new(),
@@ -344,14 +370,6 @@ impl Desk {
         };
         desk.reload()?;
         Ok(desk)
-    }
-
-    /// What each row of `question_rows` opens.
-    fn question_targets(&self) -> Vec<QuestionRow> {
-        let live = self.live_review.as_ref().map(|_| QuestionRow::LiveReview);
-        live.into_iter()
-            .chain(self.questions.iter().map(|q| QuestionRow::Question(q.id)))
-            .collect()
     }
 
     /// "#ID 題名" of an item a question is about, or a label when it has none.
@@ -372,46 +390,208 @@ impl Desk {
         }
     }
 
-    /// Rows for Next Actions: each waiting question with its item and how to
-    /// answer it. A live approval comes first, as `!` opens it first.
+    /// The row Next Actions shows for each waiting question, in order: what
+    /// kind it is, its item, and its title. j/k focuses it like a task row.
     fn question_rows(&self) -> Vec<String> {
-        // The key comes first so it stays visible when the row is cut.
-        let mut rows = Vec::new();
-        if let Some(notice) = &self.live_review {
-            rows.push(format!(
-                "! で開く: {}の承認待ち {}",
-                notice.provider,
-                self.question_item(Some(notice.item_id))
-            ));
-        }
-        for (n, q) in self.questions.iter().enumerate() {
-            // `!` opens a live approval first; the questions follow it.
-            let after = if self.live_review.is_some() {
-                "承認待ちのあと "
-            } else {
-                ""
-            };
-            let how = if n == 0 {
-                format!("{after}! で答える")
-            } else {
-                format!("{after}! → j×{n}")
-            };
-            rows.push(format!(
-                "{how}: {}「{}」",
-                self.question_item(q.item_id),
-                q.title
-            ));
-        }
-        rows
+        self.questions
+            .iter()
+            .map(|q| {
+                format!(
+                    "◆ {}: {}「{}」",
+                    q.kind.label(),
+                    self.question_item(q.item_id),
+                    q.title
+                )
+            })
+            .collect()
     }
 
+    /// The task under the cursor; none while a question has the focus, so
+    /// keys that change a task never reach one hidden behind a question.
     fn picked(&self) -> Option<&Item> {
+        if self.focused().is_some() {
+            return None;
+        }
+        self.row_item()
+    }
+
+    /// The task at the selected row, whether or not a question has the focus.
+    fn row_item(&self) -> Option<&Item> {
         self.entries[self.selected_box].get(self.selected_row)
+    }
+
+    /// The waiting question focused in Next Actions.
+    fn focused(&self) -> Option<&questions::Question> {
+        let id = self
+            .focused_question
+            .filter(|_| self.selected_box == NEXT)?;
+        self.questions.iter().find(|q| q.id == id)
+    }
+
+    /// Focus a question (or the task rows with `None`). Details starts from
+    /// the top and a new question must be read to its end again.
+    fn focus_question(&mut self, id: Option<i64>) {
+        if let Some(slot) = id.and_then(|id| self.questions.iter().position(|q| q.id == id)) {
+            self.focus_slot = slot;
+        }
+        if self.focused_question != id {
+            self.detail_scroll = 0;
+        }
+        self.focused_question = id;
+        self.question_read = None;
+        self.inline_nudged = false;
+        self.pending_no = None;
+    }
+
+    /// After the questions change: a focused question that was answered or
+    /// expired hands the focus to the one now in its place (`next`), or to
+    /// the task rows.
+    fn settle_focus(&mut self, next: bool) {
+        let Some(id) = self.focused_question else {
+            return;
+        };
+        if self.selected_box != NEXT {
+            return self.focus_question(None);
+        }
+        if self.questions.iter().any(|q| q.id == id) {
+            return;
+        }
+        let slot = self.focus_slot.min(self.questions.len().saturating_sub(1));
+        let then = next
+            .then(|| self.questions.get(slot).map(|q| q.id))
+            .flatten();
+        self.focus_question(then);
+    }
+
+    /// Move the cursor one row. Next Actions runs through its questions,
+    /// then its tasks; `wrap` goes round from the last row to the first.
+    fn move_row(&mut self, down: bool, wrap: bool) {
+        let tasks = self.entries[self.selected_box].len();
+        let asked = if self.selected_box == NEXT {
+            self.questions.len()
+        } else {
+            0
+        };
+        let len = asked + tasks;
+        if len == 0 {
+            return;
+        }
+        let at = match self.focused().map(|q| q.id) {
+            Some(id) => self.questions.iter().position(|q| q.id == id).unwrap_or(0),
+            None => asked + self.selected_row.min(tasks.saturating_sub(1)),
+        };
+        let to = match (down, wrap) {
+            (true, true) => (at + 1) % len,
+            (false, true) => (at + len - 1) % len,
+            (true, false) => (at + 1).min(len - 1),
+            (false, false) => at.saturating_sub(1),
+        };
+        if to == at {
+            return;
+        }
+        if to < asked {
+            self.focus_question(Some(self.questions[to].id));
+        } else {
+            self.focus_question(None);
+            self.selected_row = to - asked;
+            self.detail_scroll = 0;
+        }
+    }
+
+    /// The choices y and n pick for a question in Next Actions. Approvals,
+    /// sends and permissions: 1 and 2. A desk or worker question: y is the
+    /// recommended choice, and n the other one only when there are two.
+    fn inline_choices(
+        q: &questions::Question,
+    ) -> (Option<&questions::Choice>, Option<&questions::Choice>) {
+        use questions::Kind::*;
+        match q.kind {
+            Approval | Send | Permission => (
+                q.choices.iter().find(|c| c.id == 1),
+                q.choices.iter().find(|c| c.id == 2),
+            ),
+            Desk | Worker => {
+                let mut recommended = q.choices.iter().filter(|c| c.recommended);
+                let yes = recommended.next().filter(|_| recommended.next().is_none());
+                let no = yes
+                    .filter(|_| q.choices.len() == 2)
+                    .and_then(|yes| q.choices.iter().find(|c| c.id != yes.id));
+                (yes, no)
+            }
+        }
+    }
+
+    /// y, n or o on the question focused in Next Actions; false for any
+    /// other key, which also takes back a first n.
+    fn answer_inline(&mut self, code: KeyCode) -> bool {
+        let Some(q) = self.focused().cloned() else {
+            return false;
+        };
+        let (yes, no) = Self::inline_choices(&q);
+        let key = match code {
+            KeyCode::Char(c @ ('y' | 'n' | 'o')) => c,
+            _ => {
+                if self.pending_no.take().is_some() {
+                    self.status = "見送りを取り消しました".into();
+                }
+                return false;
+            }
+        };
+        if key != 'n' {
+            self.pending_no = None;
+        }
+        match key {
+            'y' => match yes {
+                Some(_) if needs_full_read(q.kind) && self.question_read != Some(q.id) => {
+                    // Also shown in Details' bottom border, where the eyes are.
+                    self.inline_nudged = true;
+                    self.status = "まだ答えていません: Details を最後まで読むと（Space・PgDn・Ctrl+D）、y で答えられます".into();
+                }
+                Some(choice) => {
+                    let id = choice.id;
+                    self.answer(q.id, questions::Answer::Choice(id));
+                }
+                None => {
+                    self.status = "推奨の選択肢が 1 つに決まっていません。Enter で選択肢を開き、番号で選んでください".into();
+                }
+            },
+            'n' => {
+                match no {
+                    Some(choice) if self.pending_no == Some(q.id) => {
+                        self.pending_no = None;
+                        let id = choice.id;
+                        self.answer(q.id, questions::Answer::Choice(id));
+                    }
+                    Some(choice) => {
+                        self.pending_no = Some(q.id);
+                        self.status = format!(
+                            "もう一度 n で「{}」と答えます（取り消せません）。ほかのキーでやめます",
+                            choice.label
+                        );
+                    }
+                    None => {
+                        self.status = "n で選ぶ選択肢がありません。Enter で選択肢を開き、番号で選んでください".into();
+                    }
+                }
+            }
+            _ => match q.kind {
+                questions::Kind::Desk | questions::Kind::Worker | questions::Kind::Send => {
+                    self.mode = Mode::QuestionText(q.id, false, false, Draft::default())
+                }
+                questions::Kind::Permission => {
+                    self.mode = Mode::QuestionText(q.id, true, false, Draft::default())
+                }
+                questions::Kind::Approval => self.status =
+                    "承認の問いには文で答えられません。y で承認するか、n を 2 回押して見送ります"
+                        .into(),
+            },
+        }
+        true
     }
 
     fn reload(&mut self) -> Result<(), StoreError> {
         self.today = self.store.today()?;
-        let selected = self.picked().map(|item| item.id);
+        let selected = self.row_item().map(|item| item.id);
         let query = self.query.to_lowercase();
         let mut entries: [Vec<Item>; BOXES.len()] = std::array::from_fn(|_| Vec::new());
         let waiting_approval = self.live_review.as_ref().map(|notice| notice.item_id);
@@ -466,7 +646,7 @@ impl Desk {
             .iter()
             .position(|i| Some(i.id) == selected)
             .unwrap_or(self.selected_row.min(rows.len().saturating_sub(1)));
-        if selected != self.picked().map(|x| x.id) {
+        if selected != self.row_item().map(|x| x.id) && self.focused().is_none() {
             self.detail_scroll = 0;
         }
         Ok(())
@@ -481,6 +661,7 @@ impl Desk {
                     format!("Saved #{} but refresh failed: {e}", item.id)
                 } else {
                     if !item.done {
+                        self.focus_question(None);
                         self.selected_box = if item.agent_review {
                             NEXT
                         } else {
@@ -517,6 +698,11 @@ impl Desk {
         if clear && let Err(e) = self.reload() {
             self.status = e.to_string();
         }
+        // Next Actions opens on its first row: a waiting question, if any.
+        let first = (self.selected_box == NEXT)
+            .then(|| self.questions.first().map(|q| q.id))
+            .flatten();
+        self.focus_question(first);
     }
 
     /// A click moves the focus to what was under it; the wheel scrolls
@@ -545,16 +731,7 @@ impl Desk {
                 self.select(i);
                 return;
             }
-            let len = self.entries[i].len();
-            let row = if down {
-                (self.selected_row + 1).min(len.saturating_sub(1))
-            } else {
-                self.selected_row.saturating_sub(1)
-            };
-            if row != self.selected_row {
-                self.selected_row = row;
-                self.detail_scroll = 0;
-            }
+            self.move_row(down, false);
         }
     }
 
@@ -646,29 +823,33 @@ impl Desk {
         let Some(i) = self.hits.boxes.iter().position(|r| r.contains(at)) else {
             return;
         };
-        let (questions, offset) = std::mem::take(&mut self.hits.lists[i]);
+        let rows = std::mem::take(&mut self.hits.lists[i]);
         let rect = self.hits.boxes[i];
         // Rows inside the border; a click on the border only picks the box.
         let row =
             (at.y > rect.y && at.y + 1 < rect.bottom()).then(|| usize::from(at.y - rect.y - 1));
-        match row.and_then(|row| questions.get(row).copied()) {
-            Some(QuestionRow::LiveReview) => {
-                self.note_visible = false;
-                self.mode = Mode::LiveReview;
-                return;
-            }
-            Some(QuestionRow::Question(id)) => return self.open_question(id),
-            None => {}
+        let target = row.and_then(|row| rows.get(row).copied());
+        if target == Some(RowTarget::LiveReview) {
+            self.note_visible = false;
+            self.mode = Mode::LiveReview;
+            return;
         }
         if i != self.selected_box {
             self.select(i);
         }
-        if let Some(row) = row.map(|row| offset + row - questions.len())
-            && row < self.entries[i].len()
-            && row != self.selected_row
-        {
-            self.selected_row = row;
-            self.detail_scroll = 0;
+        match target {
+            // A click only focuses a question: answering it takes a key.
+            Some(RowTarget::Question(id)) if self.focused_question != Some(id) => {
+                self.focus_question(Some(id))
+            }
+            Some(RowTarget::Item(row)) if row < self.entries[i].len() => {
+                if self.focused().is_some() || row != self.selected_row {
+                    self.focus_question(None);
+                    self.selected_row = row;
+                    self.detail_scroll = 0;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -807,6 +988,31 @@ impl Desk {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
             return false;
+        }
+        // A question focused in Next Actions: y/n/o answer it in place, Enter
+        // (or !) opens it with all its choices, Space reads Details on.
+        if matches!(self.mode, Mode::Desk)
+            && let Some(id) = self.focused().map(|q| q.id)
+        {
+            if self.answer_inline(key.code) {
+                return false;
+            }
+            match key.code {
+                // `!` still opens a live approval first, as it waits on a clock.
+                KeyCode::Enter => {
+                    self.open_question(id);
+                    return false;
+                }
+                KeyCode::Char('!') if self.live_review.is_none() => {
+                    self.open_question(id);
+                    return false;
+                }
+                KeyCode::Char(' ') => {
+                    self.scroll_detail(true, self.detail_page);
+                    return false;
+                }
+                _ => {}
+            }
         }
         match &mut self.mode {
             Mode::LiveReview => {
@@ -1030,10 +1236,10 @@ impl Desk {
                             questions::Kind::Desk | questions::Kind::Worker | questions::Kind::Send
                         ) =>
                     {
-                        self.mode = Mode::QuestionText(q.id, false, Draft::default())
+                        self.mode = Mode::QuestionText(q.id, false, true, Draft::default())
                     }
                     KeyCode::Char('3') if q.kind == questions::Kind::Permission => {
-                        self.mode = Mode::QuestionText(q.id, true, Draft::default())
+                        self.mode = Mode::QuestionText(q.id, true, true, Draft::default())
                     }
                     KeyCode::Char(c @ '1'..='9') => {
                         self.answer(q.id, questions::Answer::Choice(c as u8 - b'0'))
@@ -1041,8 +1247,9 @@ impl Desk {
                     _ => {}
                 }
             }
-            Mode::QuestionText(id, reason, draft) => match key.code {
-                KeyCode::Esc => self.mode = Mode::Question(*id),
+            Mode::QuestionText(id, reason, popup, draft) => match key.code {
+                KeyCode::Esc if *popup => self.mode = Mode::Question(*id),
+                KeyCode::Esc => self.mode = Mode::Desk,
                 KeyCode::Enter if !draft.trim().is_empty() => {
                     let msg = std::mem::take(draft);
                     let id = *id;
@@ -1324,20 +1531,8 @@ impl Desk {
                 KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab => {
                     self.select(self.selected_box + BOXES.len() - 1)
                 }
-                KeyCode::Char('j') | KeyCode::Down => {
-                    let len = self.entries[self.selected_box].len();
-                    if len > 0 {
-                        self.selected_row = (self.selected_row + 1) % len;
-                    }
-                    self.detail_scroll = 0;
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    let len = self.entries[self.selected_box].len();
-                    if len > 0 {
-                        self.selected_row = (self.selected_row + len - 1) % len;
-                    }
-                    self.detail_scroll = 0;
-                }
+                KeyCode::Char('j') | KeyCode::Down => self.move_row(true, true),
+                KeyCode::Char('k') | KeyCode::Up => self.move_row(false, true),
                 KeyCode::Char(c @ '1'..='6') => self.select((c as u8 - b'1') as usize),
                 _ => {}
             },
@@ -1354,7 +1549,7 @@ impl Desk {
             Mode::Filter(d) => (d, 500, false),
             Mode::Plan(_, d) => (d, 8000, false),
             Mode::StepInput(_, _, existing, d) => (d, 16000, !*existing),
-            Mode::QuestionText(_, _, d) => (d, 4000, true),
+            Mode::QuestionText(_, _, _, d) => (d, 4000, true),
             _ => return None,
         })
     }
@@ -1521,6 +1716,8 @@ impl Desk {
         if let Ok(q) = self.store.questions(questions::now()) {
             self.questions = q;
         }
+        // Answered in Next Actions: the next waiting question takes its place.
+        self.settle_focus(true);
     }
 
     fn tick(&mut self, now: Instant) {
@@ -1587,6 +1784,9 @@ impl Desk {
         self.check_dispatch(now);
         if let Ok(q) = self.store.questions(questions::now()) {
             self.questions = q;
+            // Gone elsewhere (expired, answered from the CLI): back to the
+            // tasks, so a key meant for it never answers another question.
+            self.settle_focus(false);
         }
         let ready: Vec<_> = self
             .mock_due
@@ -1760,6 +1960,9 @@ impl Desk {
         };
         if i != self.selected_box {
             self.select(i);
+        }
+        if self.focused().is_some() {
+            self.focus_question(None);
         }
         if row != self.selected_row {
             self.selected_row = row;
@@ -1953,9 +2156,19 @@ impl Desk {
         for (i, rect) in slots.into_iter().enumerate() {
             self.hits.boxes[i] = rect;
             let selected = i == self.selected_box;
-            let total = self.entries[i].len();
+            // Next Actions lists its waiting questions first, as rows the
+            // cursor stops on like the tasks below them.
+            let asked = if i == NEXT { self.questions.len() } else { 0 };
+            let focused = if selected {
+                self.focused()
+                    .and_then(|q| self.questions.iter().position(|x| x.id == q.id))
+            } else {
+                None
+            };
+            let total = asked + self.entries[i].len();
+            let cursor = focused.unwrap_or(asked + self.selected_row);
             let position = if selected && total > 0 {
-                self.selected_row.min(total - 1) + 1
+                cursor.min(total - 1) + 1
             } else {
                 0
             };
@@ -1970,37 +2183,58 @@ impl Desk {
                 continue;
             }
             let capacity = rect.height.saturating_sub(2) as usize;
-            // One row per waiting question, naming its item and the key that
-            // answers it; keep at least one row for the selected task.
-            let (mut question_rows, mut question_targets) = if i == NEXT {
-                (self.question_rows(), self.question_targets())
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let room = capacity.saturating_sub(usize::from(selected));
-            if question_rows.len() > room.min(QUESTION_ROWS) {
-                let shown = room.min(QUESTION_ROWS).saturating_sub(1);
-                let rest = question_rows.len() - shown;
-                question_rows.truncate(shown);
-                // Clicking the "more" row opens the first question not listed.
-                let more = question_targets[shown];
-                question_targets.truncate(shown);
-                if room > 0 {
-                    question_rows.push(format!("! ほか {rest} 件の問い（! で開き、j/k で順に）"));
-                    question_targets.push(more);
-                }
-            }
-            let capacity = capacity.saturating_sub(question_rows.len());
+            // A live approval stays on the top row; `!` or a click opens it.
+            let live = self
+                .live_review
+                .as_ref()
+                .filter(|_| i == NEXT)
+                .map(|notice| {
+                    format!(
+                        "! で開く: {}の承認待ち {}",
+                        notice.provider,
+                        self.question_item(Some(notice.item_id))
+                    )
+                });
+            let capacity = capacity.saturating_sub(usize::from(live.is_some()));
             let offset = if selected {
-                self.selected_row.saturating_sub(capacity.saturating_sub(1))
+                cursor.saturating_sub(capacity.saturating_sub(1))
             } else {
                 0
             };
-            self.hits.lists[i] = (question_targets, offset);
+            let mut targets: Vec<_> = live.iter().map(|_| RowTarget::LiveReview).collect();
+            let question_style = Style::new()
+                .fg(Color::Rgb(224, 175, 104))
+                .bg(BG)
+                .add_modifier(Modifier::BOLD);
+            let question_rows = if i == NEXT {
+                self.question_rows()
+            } else {
+                Vec::new()
+            };
+            let questions: Vec<_> = question_rows
+                .into_iter()
+                .zip(self.questions.iter())
+                .enumerate()
+                .skip(offset)
+                .map(|(row, (text, q))| {
+                    targets.push(RowTarget::Question(q.id));
+                    ListItem::new(text).style(if focused == Some(row) {
+                        Style::new()
+                            .fg(BG)
+                            .bg(Color::Rgb(224, 175, 104))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        question_style
+                    })
+                })
+                .collect();
+            let skip = offset.saturating_sub(asked);
+            targets.extend((skip..self.entries[i].len()).map(RowTarget::Item));
+            self.hits.lists[i] = targets;
             let task_items = self.entries[i]
                 .iter()
                 .enumerate()
-                .skip(offset)
+                .skip(skip)
                 .map(|(row, item)| {
                     ListItem::new(format!(
                         "{}{}{}",
@@ -2020,16 +2254,20 @@ impl Desk {
                         },
                         format_task(item, i, &self.today)
                     ))
-                    .style(if selected && row == self.selected_row {
-                        SELECTED
-                    } else {
-                        BASE
-                    })
+                    .style(
+                        if selected && focused.is_none() && row == self.selected_row {
+                            SELECTED
+                        } else {
+                            BASE
+                        },
+                    )
                 });
-            let questions = question_rows
+            let live = live.map(|row| ListItem::new(row).style(question_style));
+            let items = live
                 .into_iter()
-                .map(|row| ListItem::new(row).style(Style::new().fg(Color::Rgb(224, 175, 104))));
-            let items = questions.into_iter().chain(task_items).collect::<Vec<_>>();
+                .chain(questions)
+                .chain(task_items)
+                .collect::<Vec<_>>();
             f.render_widget(List::new(items).block(block), rect);
         }
         let (title, messages) = self.picked().map_or_else(
@@ -2168,18 +2406,31 @@ impl Desk {
         } else if self.questions.is_empty() {
             String::new()
         } else {
-            format!(" ! 問い {}（! で答える）", self.questions.len())
+            format!(
+                " ! 問い {}（2 の先頭。y/n/o で答える）",
+                self.questions.len()
+            )
         };
         self.hits.detail = detail;
         self.hits.compose = compose;
         let inner = Block::bordered().inner(detail);
+        // A focused question shows in full, as the question popup shows it.
+        let asked = self.focused().cloned().map(|q| {
+            let hook = self.on_approval().map(|p| p.display().to_string());
+            let about = self.question_item(q.item_id);
+            let (lines, shown) = question_lines(&q, &about, hook.as_deref(), inner.width, true);
+            (q, lines, shown)
+        });
         let text = DetailText {
             title,
             turns: messages
                 .iter()
                 .map(|m| (m.role != "agent", speaker(m), m.body.clone()))
                 .collect(),
+            question: asked.as_ref().map(|(_, lines, _)| lines.clone()),
         };
+        // Only the draft on screen can be approved (the popup sets its own).
+        self.shown_draft = asked.as_ref().and_then(|(_, _, shown)| shown.clone());
         let paragraph = text.paragraph(inner.width, &mut render::Links::default());
         self.hits.detail_text = text;
         let lines = paragraph.line_count(inner.width.max(1));
@@ -2189,13 +2440,40 @@ impl Desk {
             .min(u16::MAX as usize) as u16;
         self.detail_scroll = self.detail_scroll.min(self.detail_max);
         let mut block = Block::bordered().title(" Details ");
+        // Width the question's own footer takes from the bottom border.
+        let mut taken = 0;
+        if let Some((q, _, _)) = &asked {
+            if self.detail_scroll >= self.detail_max {
+                self.question_read = Some(q.id);
+            }
+            block = Block::bordered()
+                .title(format!(" {} #{} ", q.kind.label(), q.id))
+                .border_style(Style::new().fg(Color::Rgb(224, 175, 104)));
+            let (footer, warn) = inline_footer(
+                q,
+                self.detail_max - self.detail_scroll,
+                self.question_read == Some(q.id),
+                self.inline_nudged,
+                self.pending_no == Some(q.id),
+            );
+            if !footer.is_empty() {
+                taken = u16::try_from(unicode_width::UnicodeWidthStr::width(footer.as_str()))
+                    .unwrap_or(u16::MAX);
+                let style = if warn {
+                    Style::new().fg(BG).bg(Color::Rgb(247, 118, 142))
+                } else {
+                    Style::new().fg(Color::Rgb(224, 175, 104))
+                };
+                block = block.title_bottom(Line::styled(footer, style).left_aligned());
+            }
+        }
         if self.detail_max > 0 {
             block = block.title_bottom(
                 Line::from(detail_position(
                     self.detail_scroll,
                     inner.height,
                     lines,
-                    inner.width,
+                    inner.width.saturating_sub(taken),
                     &scroll_keys(self.typing_beside_details(), self.mouse),
                 ))
                 .right_aligned(),
@@ -2234,6 +2512,10 @@ impl Desk {
                 self.hits.field = Some(inner);
                 (Text::from(lines), true)
             }
+            _ if self.focused().is_some() => (
+                "問いには y・n・o で答えます（Enter: 選択肢の画面）".into(),
+                false,
+            ),
             _ if self.picked().is_some() => ("Enter: 指示・返事を書く".into(), false),
             _ => ("タスクを選ぶと入力できます".into(), false),
         };
@@ -2277,6 +2559,9 @@ impl Desk {
                 spans.push(Span::raw(hint));
                 Line::from(spans)
             }
+            _ if self.focused().is_some() => Line::from(
+                "y 承認・推奨  n×2 見送る  o 文で答える  Enter 選択肢  Space 読む  j/k rows  ? help",
+            ),
             _ if !self.query.is_empty() => Line::from(format!(
                 "Filter: {}   / edit   Esc clear   ? help",
                 self.query
@@ -2294,7 +2579,7 @@ impl Desk {
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
             Mode::Help => {
-                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it\n?: help   q: close this panel or quit".into(), 12));
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it\n?: help   q: close this panel or quit".into(), 13));
             }
             Mode::Add(draft) => {
                 let (rect, field) = editor_popup(
@@ -2387,7 +2672,7 @@ impl Desk {
                     let rect = popup_rect_sized(area, LARGE_POPUP.0, LARGE_POPUP.1);
                     let (width, height) = (rect.width, rect.height);
                     let (lines, shown) =
-                        question_lines(q, &about, hook.as_deref(), width.saturating_sub(2));
+                        question_lines(q, &about, hook.as_deref(), width.saturating_sub(2), false);
                     self.shown_draft = shown;
                     self.question_page = height.saturating_sub(4).max(1);
                     let block = Block::bordered()
@@ -2577,7 +2862,7 @@ n / Esc: 拒否　c: 実行を中断"
                     self.hits.popup = Some(popup(f, area, "外部送信の確認", message, height));
                 };
             }
-            Mode::QuestionText(_, _, draft) => {
+            Mode::QuestionText(_, _, _, draft) => {
                 let (rect, field) = editor_popup(
                     f,
                     area,
@@ -3171,6 +3456,7 @@ fn question_lines(
     about: &str,
     hook: Option<&str>,
     width: u16,
+    inline: bool,
 ) -> (Vec<ratatui::text::Line<'static>>, Option<(i64, String)>) {
     use ratatui::text::Line;
     let label = Style::new()
@@ -3249,12 +3535,16 @@ fn question_lines(
             |p| format!("承認すると on_approval を呼ぶ: {p}"),
         )));
     }
+    lines.push(Line::raw(""));
+    if inline {
+        lines.push(Line::styled(inline_keys(q), label));
+        return (lines, shown);
+    }
     let text = match q.kind {
         questions::Kind::Desk | questions::Kind::Worker => "　t: 自由記入",
         questions::Kind::Send => "　t: 直しを頼む",
         _ => "",
     };
-    lines.push(Line::raw(""));
     let answer = if needs_full_read(q.kind) {
         "番号: 選んで答える（承認は最後まで読んでから）"
     } else {
@@ -3264,6 +3554,63 @@ fn question_lines(
         "{answer}　j/k: 別の問い{text}　Space/PgDn・PgUp: 読む　Esc: 戻る"
     )));
     (lines, shown)
+}
+
+/// How a question focused in Next Actions is answered: what y, n and o do.
+fn inline_keys(q: &questions::Question) -> String {
+    let (yes, no) = Desk::inline_choices(q);
+    let mut keys = Vec::new();
+    match yes {
+        Some(c) if needs_full_read(q.kind) => {
+            keys.push(format!("y: {}（最後まで読んでから）", c.label))
+        }
+        Some(c) => keys.push(format!("y: {}", c.label)),
+        None => {}
+    }
+    if let Some(c) = no {
+        keys.push(format!("n を 2 回: {}", c.label));
+    }
+    keys.push(
+        match q.kind {
+            questions::Kind::Desk | questions::Kind::Worker => "o: 文で答える",
+            questions::Kind::Send => "o: 直しを頼む",
+            questions::Kind::Permission => "o: 理由を書いて拒否",
+            questions::Kind::Approval => "",
+        }
+        .to_owned(),
+    );
+    keys.push(if yes.is_some() && no.is_some() {
+        "Enter: 選択肢の画面".to_owned()
+    } else {
+        "Enter: 番号で選ぶ".to_owned()
+    });
+    keys.retain(|k| !k.is_empty());
+    format!("{}　j/k: ほかの行", keys.join("　"))
+}
+
+/// Details' bottom border for a focused question: what is left to read and
+/// whether y answers yet, or that a second n declines. `warn` when y came too
+/// early or n waits for its second press.
+fn inline_footer(
+    q: &questions::Question,
+    remaining: u16,
+    read: bool,
+    nudged: bool,
+    pending_no: bool,
+) -> (String, bool) {
+    if pending_no {
+        let label = Desk::inline_choices(q).1.map_or("", |c| c.label.as_str());
+        return (
+            format!(" もう一度 n で「{label}」　ほかのキーでやめる "),
+            true,
+        );
+    }
+    match (needs_full_read(q.kind), read, remaining) {
+        (true, true, _) => (" 読み終えました　y で答えられます ".into(), false),
+        (true, false, n) => (format!(" ↓ 残り {n} 行を Space で読むと y "), nudged),
+        (false, _, 0) => (String::new(), false),
+        (false, _, n) => (format!(" ↓ 残り {n} 行　Space/PgDn: 読む "), false),
+    }
 }
 
 /// Lines a question popup scrolls by (Space, PageDown, Ctrl+D and back)
@@ -4128,7 +4475,7 @@ mod tests {
         desk.questions = desk.store.questions(questions::now()).unwrap();
         let text = |id: i64| {
             let q = desk.questions.iter().find(|q| q.id == id).unwrap();
-            let (lines, shown) = question_lines(q, "#1 synthetic", Some("/hook"), 68);
+            let (lines, shown) = question_lines(q, "#1 synthetic", Some("/hook"), 68, false);
             let text = lines
                 .iter()
                 .map(|l| {
@@ -4275,19 +4622,25 @@ mod tests {
         assert_eq!(
             desk.question_rows(),
             [
-                format!("! で答える: #{} Synthetic asked「Which name」", item.id),
-                "! → j×1: 項目なし「Loose one」".to_owned(),
+                format!(
+                    "◆ worker の問い: #{} Synthetic asked「Which name」",
+                    item.id
+                ),
+                "◆ worker の問い: 項目なし「Loose one」".to_owned(),
             ]
         );
         // Wide text renders with padding; compare without spaces.
         let screen = view(&mut desk, 140, 40).concat().replace(' ', "");
         assert!(!screen.contains("!問い("), "{screen}");
         assert!(
-            screen.contains(&format!("!で答える:#{}Syntheticasked", item.id)),
+            screen.contains(&format!("◆workerの問い:#{}Syntheticasked", item.id)),
             "{screen}"
         );
-        assert!(screen.contains("!→j×1:項目なし"), "{screen}");
-        assert!(screen.contains("!問い2（!で答える）"), "{screen}");
+        assert!(screen.contains("◆workerの問い:項目なし"), "{screen}");
+        assert!(
+            screen.contains("!問い2（2の先頭。y/n/oで答える）"),
+            "{screen}"
+        );
         press(&mut desk, '!');
         assert_eq!(desk.mode, Mode::Question(first));
         let popup = view(&mut desk, 140, 40).concat().replace(' ', "");
@@ -4716,7 +5069,7 @@ mod tests {
             assert_eq!(desk.question_scroll, expected.height - 4);
         }
         for (width, height, expected) in sizes {
-            desk.mode = Mode::QuestionText(id, false, Draft::default());
+            desk.mode = Mode::QuestionText(id, false, true, Draft::default());
             let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
             term.draw(|frame| desk.draw(frame)).unwrap();
             assert_eq!(desk.hits.popup, Some(expected), "{width}x{height}");
@@ -5093,7 +5446,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_question_row_opens_that_question() {
+    fn a_click_on_a_question_row_focuses_it_and_enter_opens_it() {
         let mut store = Sqlite::demo().unwrap();
         let body = vec!["長い本文"; 60].join("\n");
         for title in ["First ask", "Second ask"] {
@@ -5107,6 +5460,15 @@ mod tests {
         desk.questions = desk.store.questions(questions::now()).unwrap();
         let screen = view(&mut desk, 140, 40);
         click(&mut desk, locate(&screen, "Second ask"));
+        // A click focuses the question and never answers it.
+        assert_eq!(desk.mode, Mode::Desk);
+        assert_eq!(desk.selected_box, NEXT);
+        assert_eq!(desk.focused().unwrap().title, "Second ask");
+        assert_eq!(desk.store.questions(questions::now()).unwrap().len(), 2);
+        let screen = view(&mut desk, 140, 40);
+        click(&mut desk, locate(&screen, "Second ask"));
+        assert_eq!(desk.mode, Mode::Desk);
+        desk.key(KeyEvent::from(KeyCode::Enter));
         let Mode::Question(id) = desk.mode else {
             panic!("{:?}", desk.mode)
         };
@@ -5125,6 +5487,233 @@ mod tests {
             (popup.x + 1, popup.y + 1),
         );
         assert_eq!(desk.question_scroll, WHEEL_ROWS);
+    }
+
+    /// The question's answer as kept in the DB: the choice and the text.
+    fn kept_answer(db: &std::path::Path, id: i64) -> (Option<u8>, Option<String>) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT answer_option, answer_text FROM local_question WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn next_actions_answers_its_questions_in_place_with_y_n_and_o() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lazygtd.db");
+        let mut store = Sqlite::open(&db).unwrap();
+        let item = store.add_with_body("Synthetic task", "", "user").unwrap();
+        let item = store
+            .move_to(item.id, item.revision, "next", "user")
+            .unwrap();
+        let import = |store: &mut Sqlite, q: serde_json::Value| {
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let long = (1..=80).map(|n| format!("step {n}\n")).collect::<String>();
+        let approval = import(
+            &mut store,
+            serde_json::json!({"kind": "approval", "title": "Run the synthetic tool?",
+                "body": "Synthetic", "command": format!("synthetic-tool\n{long}")}),
+        );
+        let pair = import(
+            &mut store,
+            serde_json::json!({"kind": "worker", "title": "Pick a name", "body": "b",
+                "choices": [{"id": 1, "label": "Keep", "recommended": true},
+                            {"id": 2, "label": "Drop", "recommended": false}]}),
+        );
+        let three = import(
+            &mut store,
+            serde_json::json!({"kind": "desk", "title": "Which plan", "body": "b",
+                "choices": [{"id": 1, "label": "Plan A", "recommended": false},
+                            {"id": 2, "label": "Plan B", "recommended": true},
+                            {"id": 3, "label": "Plan C", "recommended": false}]}),
+        );
+        let written = import(
+            &mut store,
+            serde_json::json!({"kind": "worker", "title": "Anything to add", "body": "b",
+                "choices": [{"id": 1, "label": "No", "recommended": true}]}),
+        );
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        let ids = |desk: &Desk| desk.questions.iter().map(|q| q.id).collect::<Vec<_>>();
+        assert_eq!(ids(&desk), [approval, pair, three, written]);
+        let compact = |desk: &mut Desk| view(desk, 120, 40).join("\n").replace(' ', "");
+
+        // Next Actions opens on its first question, shown in full in Details.
+        desk.select(NEXT);
+        assert_eq!(desk.focused().unwrap().id, approval);
+        assert!(desk.picked().is_none());
+        let screen = compact(&mut desk);
+        assert!(
+            screen.contains(&format!("承認の問い#{approval}")),
+            "{screen}"
+        );
+        assert!(screen.contains("──実行するコマンド（全文）──"), "{screen}");
+        assert!(screen.contains("↓残り67行をSpaceで読むとy"), "{screen}");
+        assert!(screen.contains("1of5"), "{screen}");
+
+        // Task keys do nothing to the task hidden under a question.
+        press(&mut desk, 'x');
+        assert!(!desk.store.show(item.id).unwrap().done);
+
+        // y before the end of the text does not approve; it says to read on.
+        press(&mut desk, 'y');
+        assert!(desk.inline_nudged);
+        assert!(desk.status.contains("最後まで読む"), "{}", desk.status);
+        assert_eq!(kept_answer(&db, approval), (None, None));
+        // Moving away and back starts it from the top: read again.
+        press(&mut desk, ' ');
+        assert!(desk.detail_scroll > 0);
+        press(&mut desk, 'j');
+        press(&mut desk, 'k');
+        assert_eq!(desk.focused().unwrap().id, approval);
+        assert_eq!(desk.detail_scroll, 0);
+        assert!(!desk.inline_nudged);
+        for _ in 0..30 {
+            view(&mut desk, 120, 40);
+            press(&mut desk, ' ');
+        }
+        let screen = compact(&mut desk);
+        assert!(
+            screen.contains("読み終えました　yで答えられます"),
+            "{screen}"
+        );
+        // Scrolling back up after reading it all still lets y approve.
+        desk.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, approval).0, Some(1));
+        // The next question takes its place.
+        assert_eq!(desk.focused().unwrap().id, pair);
+
+        // n asks for a second n; any other key takes it back.
+        press(&mut desk, 'n');
+        assert_eq!(desk.pending_no, Some(pair));
+        assert!(compact(&mut desk).contains("もう一度nで「Drop」"));
+        press(&mut desk, 'x');
+        assert_eq!(desk.pending_no, None);
+        assert_eq!(kept_answer(&db, pair), (None, None));
+        press(&mut desk, 'n');
+        press(&mut desk, 'n');
+        assert_eq!(kept_answer(&db, pair).0, Some(2));
+        assert_eq!(desk.focused().unwrap().id, three);
+
+        // Three choices: y is the recommended one, n has none to pick, and
+        // Enter opens the popup to pick by number.
+        let screen = compact(&mut desk);
+        assert!(screen.contains("y:PlanB"), "{screen}");
+        press(&mut desk, 'n');
+        assert_eq!(desk.pending_no, None);
+        assert!(desk.status.contains("Enter"), "{}", desk.status);
+        desk.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(desk.mode, Mode::Question(three));
+        press(&mut desk, 'q');
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, three).0, Some(2));
+
+        // o writes the answer; Esc leaves the field for Next Actions.
+        assert_eq!(desk.focused().unwrap().id, written);
+        press(&mut desk, 'o');
+        assert!(matches!(desk.mode, Mode::QuestionText(id, false, false, _) if id == written));
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(desk.mode, Mode::Desk);
+        press(&mut desk, 'o');
+        for c in "Synthetic note".chars() {
+            press(&mut desk, c);
+        }
+        desk.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            kept_answer(&db, written),
+            (None, Some("Synthetic note".into()))
+        );
+
+        // With every question answered, the task rows have the cursor again.
+        assert!(desk.focused().is_none());
+        assert_eq!(desk.picked().unwrap().id, item.id);
+        let screen = compact(&mut desk);
+        assert!(!screen.contains("◆"), "{screen}");
+    }
+
+    #[test]
+    fn y_on_a_send_in_next_actions_approves_only_the_draft_details_showed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lazygtd.db");
+        let draft = dir.path().join("draft.md");
+        std::fs::write(&draft, "Synthetic comment body\n").unwrap();
+        let path = draft.to_str().unwrap();
+        let digest = questions::draft_digest(path).unwrap();
+        let mut store = Sqlite::open(&db).unwrap();
+        let send = store
+            .import_question(
+                &serde_json::from_value(serde_json::json!({"kind": "send",
+                    "title": "Post?", "body": "b", "destination": "example.invalid/pr/1",
+                    "draft_path": path, "draft_sha256": digest}))
+                .unwrap(),
+                questions::now(),
+            )
+            .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        desk.select(NEXT);
+        // Not drawn yet: nothing has been shown, so y does not approve.
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, send), (None, None));
+        let screen = view(&mut desk, 120, 40).concat();
+        assert!(screen.contains("Synthetic comment body"), "{screen}");
+        assert_eq!(desk.shown_draft, Some((send, digest)));
+        // The draft changed after it was shown: y refuses.
+        std::fs::write(&draft, "Changed after review\n").unwrap();
+        press(&mut desk, 'y');
+        assert!(desk.status.contains("変わりました"), "{}", desk.status);
+        assert_eq!(kept_answer(&db, send), (None, None));
+        std::fs::write(&draft, "Synthetic comment body\n").unwrap();
+        view(&mut desk, 120, 40);
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, send).0, Some(1));
+    }
+
+    #[test]
+    fn an_approval_takes_no_text_and_a_question_gone_elsewhere_frees_the_keys() {
+        let mut store = Sqlite::demo().unwrap();
+        let import = |store: &mut Sqlite, q: serde_json::Value| {
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let approval = import(
+            &mut store,
+            serde_json::json!({"kind": "approval", "title": "Short", "body": "b",
+                "command": "synthetic-tool"}),
+        );
+        let other = import(
+            &mut store,
+            serde_json::json!({"kind": "worker", "title": "Later", "body": "b",
+                "choices": [{"id": 1, "label": "A", "recommended": true}]}),
+        );
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        desk.select(NEXT);
+        assert_eq!(desk.focused().unwrap().id, approval);
+        press(&mut desk, 'o');
+        assert_eq!(desk.mode, Mode::Desk);
+        assert!(
+            desk.status.contains("文で答えられません"),
+            "{}",
+            desk.status
+        );
+        // Answered from elsewhere: the focus goes back to the tasks, not to
+        // the next question, so a key meant for this one answers nothing.
+        desk.store
+            .answer(approval, questions::Answer::Choice(2), questions::now())
+            .unwrap();
+        desk.tick(Instant::now());
+        assert!(desk.focused().is_none());
+        assert!(desk.questions.iter().any(|q| q.id == other));
     }
 
     #[test]
