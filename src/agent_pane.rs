@@ -239,6 +239,25 @@ pub struct Row {
     pub session: Option<Session>,
 }
 
+/// Whether the pane lists this item: it is open, and an agent holds it —
+/// the user's words wait to be handed over, it is the agent's turn, a run
+/// works on it, or the worker bound to it is running. The TUI leaves these
+/// out of Waiting For, so each item shows in one of the two.
+pub fn holds(item: &Item, sessions: Option<&[Session]>) -> bool {
+    !item.done
+        && !item.archived
+        && (item.pending_message
+            || item.agent_turn
+            || item.agent_active
+            || worker_session(item, sessions).is_some_and(|s| s.running))
+}
+
+/// The listed session of the worker the item is bound to, if any.
+fn worker_session<'a>(item: &Item, sessions: Option<&'a [Session]>) -> Option<&'a Session> {
+    let worker = bound_worker(&item.instructions).filter(|w| *w != ORCHESTRATOR)?;
+    sessions?.iter().find(|s| s.name == worker)
+}
+
 /// The rows of the pane: the orchestrator when it has something or is
 /// listed, and each worker that holds the turn, waits for its words, or is
 /// running, busiest first (the orchestrator first among equals). `sessions` is `None` while the CLI is not read.
@@ -262,13 +281,9 @@ pub fn rows(items: &[Item], sessions: Option<&[Session]>) -> Vec<Row> {
             session: session.cloned(),
         });
     };
-    for item in items.iter().filter(|i| !i.done && !i.archived) {
+    for item in items.iter().filter(|i| holds(i, sessions)) {
         let worker = bound_worker(&item.instructions).filter(|w| *w != ORCHESTRATOR);
-        let session = worker.and_then(listed);
-        let running = session.is_some_and(|s| s.running);
-        if !(item.pending_message || item.agent_turn || item.agent_active || running) {
-            continue;
-        }
+        let session = worker_session(item, sessions);
         let phase = if item.pending_message {
             Phase::Queued
         } else if item.agent_turn || item.agent_active || session.is_some_and(|s| s.busy) {
