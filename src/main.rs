@@ -46,7 +46,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
+    },
 };
 
 const BOXES: [&str; 6] = [
@@ -1667,19 +1670,54 @@ impl Desk {
         } else {
             format!(" ! 問い {}（! で答える）", self.questions.len())
         };
-        let width = usize::from(detail.width.saturating_sub(2).max(1));
-        let styles = render::markdown(&title, detail.width.saturating_sub(2));
+        let inner = Block::bordered().inner(detail);
+        let styles = render::markdown(&title, inner.width);
         let paragraph = Paragraph::new(Text::from(styles))
             .style(BASE)
-            .block(Block::bordered().title(" Details "))
             .wrap(Wrap { trim: false });
-        self.detail_page = (detail.height.saturating_sub(2) / 2).max(1);
-        self.detail_max = paragraph
-            .line_count(width as u16)
-            .saturating_sub(usize::from(detail.height))
+        let lines = paragraph.line_count(inner.width.max(1));
+        self.detail_page = (inner.height / 2).max(1);
+        self.detail_max = lines
+            .saturating_sub(usize::from(inner.height))
             .min(u16::MAX as usize) as u16;
         self.detail_scroll = self.detail_scroll.min(self.detail_max);
-        f.render_widget(paragraph.scroll((self.detail_scroll, 0)), detail);
+        let mut block = Block::bordered().title(" Details ");
+        if self.detail_max > 0 {
+            block = block.title_bottom(
+                Line::from(detail_position(
+                    self.detail_scroll,
+                    inner.height,
+                    lines,
+                    inner.width,
+                ))
+                .right_aligned(),
+            );
+        }
+        f.render_widget(
+            paragraph.block(block).scroll((self.detail_scroll, 0)),
+            detail,
+        );
+        if self.detail_max > 0 {
+            // The thumb rides the right border, between the corners.
+            let track = Rect {
+                y: inner.y,
+                height: inner.height,
+                ..detail
+            };
+            let mut state = ScrollbarState::new(usize::from(self.detail_max) + 1)
+                .viewport_content_length(usize::from(inner.height))
+                .position(usize::from(self.detail_scroll));
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(Some("│"))
+                    .thumb_symbol("┃")
+                    .thumb_style(FOCUS),
+                track,
+                &mut state,
+            );
+        }
         let (reply, active) = match &self.mode {
             Mode::Compose(_, draft) => {
                 let inner = Block::bordered().inner(compose);
@@ -1745,7 +1783,7 @@ impl Desk {
         );
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
-            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U: scroll\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
+            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
             Mode::Add(draft) => editor_popup(f, area, "Add Inbox item", "", draft, &editor_hint("Enter: add", true), 11),
             Mode::Instruct(_,draft) => editor_popup(f,area,"Agent instructions","",draft,&editor_hint("Enter: save locally", true),11),
             Mode::EditBody(_,draft)=>editor_popup(f,area,"Edit body","",draft,&editor_hint("Enter: save", true),11),
@@ -1774,7 +1812,7 @@ impl Desk {
                     let block=block.title_bottom(Line::styled(footer,style).centered());
                     let paragraph=Paragraph::new(lines).style(BASE)
                         .block(block).wrap(Wrap{trim:false});
-                    f.render_widget(Clear,rect);
+                    clear_popup(f, rect);
                     f.render_widget(paragraph.scroll((self.question_scroll,0)),rect);
                 }
             }
@@ -2020,6 +2058,21 @@ fn format_task(item: &Item, today: &str) -> String {
     }
 }
 
+/// The Details footer when the text runs past the box: the shown lines out of
+/// all of them, and the keys that scroll, dropped first when the box is narrow.
+fn detail_position(scroll: u16, rows: u16, lines: usize, room: u16) -> String {
+    let first = usize::from(scroll) + 1;
+    let last = (usize::from(scroll) + usize::from(rows)).min(lines);
+    let more = if last < lines { " ▼" } else { "" };
+    let position = format!(" {first}-{last}/{lines}行{more} ");
+    let keys = format!("{position}Ctrl+D/U PgDn/PgUp: スクロール ");
+    if unicode_width::UnicodeWidthStr::width(keys.as_str()) + 2 <= usize::from(room) {
+        keys
+    } else {
+        position
+    }
+}
+
 fn editor_hint(action: &str, multiline: bool) -> String {
     if multiline {
         format!("\n{action}  Ctrl+J / Shift+Enter: newline  Esc: cancel")
@@ -2051,7 +2104,7 @@ fn editor_popup(
     let (mut body, (x, y)) = draft.view(inner.width, rows);
     body.resize(usize::from(rows), Line::default());
     let top = head.len() as u16;
-    f.render_widget(Clear, rect);
+    clear_popup(f, rect);
     f.render_widget(
         Paragraph::new([head, body, foot].concat()).block(block),
         rect,
@@ -2096,9 +2149,27 @@ fn popup_rect(area: Rect, height: u16) -> Rect {
     )
 }
 
+/// Clears `rect` for a popup, and blanks a wide character behind it that
+/// starts just left of the popup. ratatui assumes a wide cell is followed by
+/// a blank one and skips that next cell when it draws, so such a character
+/// (a Japanese title in the list behind) would hide the popup's left border.
+fn clear_popup(f: &mut Frame, rect: Rect) {
+    f.render_widget(Clear, rect);
+    let buf = f.buffer_mut();
+    let rect = rect.intersection(buf.area);
+    for y in rect.top()..rect.bottom() {
+        for dx in 1..=rect.x.saturating_sub(buf.area.x).min(3) {
+            let cell = &mut buf[(rect.x - dx, y)];
+            if unicode_width::UnicodeWidthStr::width(cell.symbol()) > usize::from(dx) {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+}
+
 fn popup(f: &mut Frame, area: Rect, title: &str, body: String, height: u16) {
     let rect = popup_rect(area, height);
-    f.render_widget(Clear, rect);
+    clear_popup(f, rect);
     f.render_widget(
         Paragraph::new(body)
             .block(Block::bordered().title(title))
@@ -3401,5 +3472,149 @@ mod tests {
         assert!(desk.store.show(closed.id).unwrap().done);
         desk.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(desk.mode == Mode::Desk);
+    }
+
+    /// The screen as a terminal shows it: the cell a wide character covers is
+    /// left out, so Japanese reads without gaps.
+    fn view_text(desk: &mut Desk, width: u16, height: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| desk.draw(frame)).unwrap();
+        let b = term.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let mut line = String::new();
+                let mut skip = 0;
+                for x in 0..width {
+                    let symbol = b[(x, y)].symbol();
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    skip = unicode_width::UnicodeWidthStr::width(symbol).saturating_sub(1);
+                    line.push_str(symbol);
+                }
+                line
+            })
+            .collect()
+    }
+
+    /// Every wide cell on screen is followed by a blank one, as ratatui's
+    /// diff assumes; otherwise it skips the next cell and the terminal shows
+    /// the wide character over whatever was drawn there.
+    fn assert_wide_cells_are_followed_by_blanks(b: &ratatui::buffer::Buffer) {
+        for y in b.area.top()..b.area.bottom() {
+            for x in b.area.left()..b.area.right() - 1 {
+                if unicode_width::UnicodeWidthStr::width(b[(x, y)].symbol()) > 1 {
+                    assert_eq!(
+                        b[(x + 1, y)].symbol(),
+                        " ",
+                        "({x}, {y}) {:?} hides the next cell",
+                        b[(x, y)].symbol(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn popups_keep_their_left_border_over_japanese_text() {
+        // Wide characters start at even columns, so one is half under a
+        // popup whose left border is at an odd column.
+        let row = "日本語の題".repeat(30);
+        for width in [99, 100, 101, 120] {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                f.render_widget(Paragraph::new(vec![Line::from(row.as_str()); 30]), area);
+                popup(f, area, "Add Inbox item", "日本語の入力".into(), 11);
+            })
+            .unwrap();
+            let b = term.backend().buffer();
+            assert_wide_cells_are_followed_by_blanks(b);
+            let rect = popup_rect(b.area, 11);
+            for y in rect.top()..rect.bottom() {
+                assert!(
+                    ["│", "┌", "└"].contains(&b[(rect.x, y)].symbol()),
+                    "width {width} row {y}: {:?}",
+                    b[(rect.x, y)].symbol()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_dialog_over_the_demo_draws_no_hidden_cells() {
+        for width in [100, 101, 120, 121] {
+            let mut desk = Desk::demo();
+            press(&mut desk, '3');
+            press(&mut desk, 'c');
+            for ch in "日本語の入力をためしています。".chars() {
+                press(&mut desk, ch);
+            }
+            assert!(matches!(desk.mode, Mode::Add(_)));
+            let mut term = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            term.draw(|frame| desk.draw(frame)).unwrap();
+            assert_wide_cells_are_followed_by_blanks(term.backend().buffer());
+        }
+    }
+
+    #[test]
+    fn long_details_show_where_they_are_and_how_to_scroll() {
+        let mut desk = Desk::demo();
+        let item = desk.picked().cloned().unwrap();
+        let body = (1..=60)
+            .map(|i| format!("行 {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        desk.store
+            .edit_body(item.id, item.revision, &body, "user")
+            .unwrap();
+        desk.reload().unwrap();
+
+        let screen = view_text(&mut desk, 120, 30);
+        let footer = screen
+            .iter()
+            .find(|line| line.contains("Ctrl+D/U PgDn/PgUp: スクロール"))
+            .unwrap_or_else(|| panic!("{}", screen.join("\n")));
+        assert!(footer.contains(" 1-"), "{footer}");
+        assert!(footer.contains('▼'), "{footer}");
+        assert!(screen.iter().any(|line| line.ends_with('┃')));
+
+        desk.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let page = desk.detail_page;
+        assert_eq!(desk.detail_scroll, page);
+        let screen = view_text(&mut desk, 120, 30);
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains(&format!(" {}-", page + 1))),
+            "{}",
+            screen.join("\n")
+        );
+
+        for _ in 0..30 {
+            desk.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        assert_eq!(desk.detail_scroll, desk.detail_max);
+        let screen = view_text(&mut desk, 120, 30);
+        let footer = screen
+            .iter()
+            .find(|line| line.contains("スクロール"))
+            .unwrap();
+        assert!(!footer.contains('▼'), "{footer}");
+
+        // A short item shows no position at all.
+        press(&mut desk, 'j');
+        let screen = view_text(&mut desk, 120, 30);
+        assert!(!screen.iter().any(|line| line.contains("スクロール")));
+    }
+
+    #[test]
+    fn details_position_drops_the_keys_when_narrow() {
+        assert_eq!(
+            detail_position(0, 10, 25, 80),
+            " 1-10/25行 ▼ Ctrl+D/U PgDn/PgUp: スクロール "
+        );
+        assert_eq!(detail_position(15, 10, 25, 20), " 16-25/25行 ");
     }
 }
