@@ -120,7 +120,10 @@ SHA256SUMS, bundled notices and GitHub build provenance, not OS signatures. When
 GTD box, assignee and agent run are independent. `2 次の行動` lists only what
 you move next: a next action that waits for the agent (assigned to the agent, or
 one you just wrote to) shows under `4 連絡待ち` with `AI ·` until the agent
-replies or hands it back. In the TUI, `a` switches assignee and `i` saves
+replies or hands it back. One mark before the title tells where your words
+stand: `◌` waits for the orchestrator (or the next run) to pick them up, a
+spinning `⠋` means an agent has them or is running, and `●` is an unread reply.
+Details spell it out with who has them and how long ago you wrote. In the TUI, `a` switches assignee and `i` saves
 directions without sending anything. Try `lazygtd --demo`, press `4`, select the
 AI task, then press `s`. Or press Enter and write a follow-up directly in the
 reply box. This uses a fake agent, returns the task to `2 次の行動`, and keeps

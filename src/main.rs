@@ -172,6 +172,8 @@ struct Desk {
     question_end: u16,
     /// 1 was pressed on an approval not read to its end yet.
     question_nudged: bool,
+    /// Advances once per redraw tick so the "being handled" mark spins.
+    spin: usize,
     mode: Mode,
 }
 
@@ -194,6 +196,7 @@ impl Desk {
             detail_page: 12,
             detail_max: 0,
             mock_due: BTreeMap::new(),
+            spin: 0,
             reading: None,
             today: String::new(),
             questions: Vec::new(),
@@ -710,7 +713,7 @@ impl Desk {
                         } else {
                             // The orchestrator's watcher forwards it and marks it delivered.
                             self.status = format!(
-                                "{to}へ送りました。届くと（未送信）が消えます。返事までは連絡待ちに出ます"
+                                "{to}へ送りました。印が ◌ 受け取り待ち → ⠋ 対応中 → ● 返事 と変わります"
                             );
                         }
                     } else if matches!(&result, Err(StoreError::Stale { .. })) {
@@ -1157,6 +1160,7 @@ impl Desk {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.spin = self.spin.wrapping_add(1);
         if self.live_review.as_ref().is_some_and(|n| now >= n.deadline) {
             self.live_review = None;
             let _ = self.reload();
@@ -1488,12 +1492,8 @@ impl Desk {
                                 self.live_review.as_ref().filter(|n| n.item_id == item.id)
                         {
                             review.badge()
-                        } else if item.unread_reply {
-                            "● "
-                        } else if item.pending_message {
-                            "… "
                         } else {
-                            ""
+                            handling(item).map_or("", |h| h.mark(self.spin))
                         },
                         // Next Actions holds only the user's turns, so it needs no owner.
                         if i != NEXT && (item.assignee == "agent" || item.agent_turn) {
@@ -1526,11 +1526,9 @@ impl Desk {
                 let mut summary =
                     format!("#{}  r{}  担当: {}\n\n{}", x.id, x.revision, who, x.title);
                 let m = &x.planning;
-                if x.agent_turn {
-                    summary.push_str(&format!(
-                        "\n\n## {}の番\n返事か「あなたの番」が届くと、次の行動に戻ります。",
-                        recipient(x)
-                    ));
+                let messages = self.store.conversation(x.id).unwrap_or_default();
+                if let Some(state) = handling_detail(x, &messages, unix_now(), self.spin) {
+                    summary.push_str(&format!("\n\n{state}"));
                 }
                 if let Some(turn) = &m.your_turn {
                     summary.push_str(&format!("\n\n## あなたの番（m で済ませる）\n{turn}"));
@@ -1635,13 +1633,13 @@ impl Desk {
                         d.question, d.run_id
                     ));
                 }
-                if let Ok(messages) = self.store.conversation(x.id)
-                    && !messages.is_empty()
-                {
+                if !messages.is_empty() {
                     summary.push_str("\n\n## エージェントとの会話");
                     for m in messages {
                         let name = if m.role == "agent" {
                             "エージェント".to_owned()
+                        } else if m.delivered_to.as_deref() == Some("orchestrator") {
+                            "自分（窓口に届けた）".to_owned()
                         } else if let Some(to) = &m.delivered_to {
                             format!("自分（{to} に届けた）")
                         } else if m.run_id.is_none() {
@@ -1870,6 +1868,141 @@ fn recipient(item: &Item) -> String {
         .map(str::trim)
         .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace))
         .map_or_else(|| "窓口".to_owned(), |name| format!("worker {name} "))
+}
+
+/// Where the conversation with the agent stands, as one mark in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handling {
+    /// The user's words wait for the orchestrator (or the next run) to pick them up.
+    Queued,
+    /// An agent has them, or a run is going, and the reply has not come yet.
+    Working,
+    /// An agent reply waits to be read.
+    Replied,
+}
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+impl Handling {
+    /// The list mark with its trailing space.
+    fn mark(self, spin: usize) -> &'static str {
+        const SPINNING: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
+        match self {
+            Self::Queued => "◌ ",
+            Self::Working => SPINNING[spin % SPINNING.len()],
+            Self::Replied => "● ",
+        }
+    }
+}
+
+fn handling(item: &Item) -> Option<Handling> {
+    if item.pending_message {
+        Some(Handling::Queued)
+    } else if item.unread_reply {
+        Some(Handling::Replied)
+    } else if item.agent_active || item.agent_turn {
+        Some(Handling::Working)
+    } else {
+        None
+    }
+}
+
+/// The Details section that spells out the list mark: who has the user's
+/// words and since when.
+fn handling_detail(
+    item: &Item,
+    messages: &[talk::Message],
+    now: Option<i64>,
+    spin: usize,
+) -> Option<String> {
+    // Deliveries keep no time the TUI reads, so count from the writing.
+    let sent = |m: Option<&talk::Message>| {
+        m.and_then(|m| ago(&m.written_at, now?))
+            .map(|ago| format!("（{ago}前に送信）"))
+            .unwrap_or_default()
+    };
+    let spinner = SPINNER[spin % SPINNER.len()];
+    Some(match handling(item)? {
+        Handling::Queued => {
+            let first = messages
+                .iter()
+                .find(|m| m.role == "user" && m.run_id.is_none() && m.delivered_to.is_none());
+            let who = recipient(item);
+            let (waits, then) = if who == "窓口" {
+                ("窓口がまだ受け取っていません", "受け取ると")
+            } else {
+                ("窓口がまだ届けていません", "届くと")
+            };
+            format!(
+                "## ◌ 受け取り待ち\n宛先: {}{}\n{waits}。ふつう数秒〜数十秒で拾われ、{then}「{spinner} 対応中」に変わります。",
+                who.trim_end(),
+                sent(first)
+            )
+        }
+        Handling::Working => {
+            let last = messages.iter().rev().find(|m| m.role == "user");
+            let who = match last {
+                Some(m) if m.delivered_to.as_deref() == Some("orchestrator") => "窓口".to_owned(),
+                Some(talk::Message {
+                    delivered_to: Some(to),
+                    ..
+                }) => format!("worker {to}"),
+                Some(talk::Message {
+                    run_id: Some(run), ..
+                }) => format!("エージェント（実行 #{run}）"),
+                _ => String::new(),
+            };
+            // Without the turn, the last words were answered already; only a run goes on.
+            if who.is_empty() || !item.agent_turn {
+                format!("## {spinner} 対応中\nエージェントが動いています。")
+            } else {
+                format!(
+                    "## {spinner} 対応中\n受け取り: {who}{}\n返事を待っています。返事か「あなたの番」が届くと、次の行動に戻ります。",
+                    sent(last)
+                )
+            }
+        }
+        Handling::Replied => {
+            "## ● 返事が届いています\n下の「エージェントとの会話」の最後を読んでください。"
+                .to_owned()
+        }
+    })
+}
+
+fn unix_now() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+}
+
+/// Seconds since the Unix epoch of a stored UTC time (`YYYY-MM-DDTHH:MM:SS…Z`).
+fn unix_time(at: &str) -> Option<i64> {
+    let num = |range: std::ops::Range<usize>| at.get(range)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from 1970-01-01 in the proleptic Gregorian calendar.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3_600 + min * 60 + sec)
+}
+
+/// How long ago `at` was, in its largest whole unit.
+fn ago(at: &str, now: i64) -> Option<String> {
+    let s = (now - unix_time(at)?).max(0);
+    Some(match s {
+        0..60 => format!("{s}秒"),
+        60..3_600 => format!("{}分", s / 60),
+        3_600..86_400 => format!("{}時間", s / 3_600),
+        _ => format!("{}日", s / 86_400),
+    })
 }
 
 fn format_task(item: &Item, today: &str) -> String {
@@ -3058,6 +3191,59 @@ mod tests {
     }
 
     #[test]
+    fn stored_times_count_back_from_now() {
+        assert_eq!(unix_time("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(unix_time("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(unix_time("2026-12-01T09:30:15.250Z"), Some(1_796_117_415));
+        assert_eq!(unix_time("not a time"), None);
+        let now = 1_796_117_415;
+        assert_eq!(ago("2026-12-01T09:30:03Z", now).as_deref(), Some("12秒"));
+        assert_eq!(ago("2026-12-01T09:27:00Z", now).as_deref(), Some("3分"));
+        assert_eq!(ago("2026-12-01T07:00:00Z", now).as_deref(), Some("2時間"));
+        assert_eq!(ago("2026-11-29T09:30:15Z", now).as_deref(), Some("2日"));
+        // A clock behind the database must not show a negative wait.
+        assert_eq!(ago("2026-12-01T09:31:00Z", now).as_deref(), Some("0秒"));
+    }
+
+    #[test]
+    fn one_mark_tells_how_the_agent_handles_the_users_words() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store.add_with_body("Synthetic talk", "", "user").unwrap();
+        assert_eq!(handling(&item), None);
+        let item = store
+            .send_message(item.id, item.revision, "Please look", "user")
+            .unwrap();
+        assert_eq!(handling(&item), Some(Handling::Queued));
+        let messages = store.conversation(item.id).unwrap();
+        let now = unix_time(&messages[0].written_at).map(|t| t + 7);
+        let text = handling_detail(&item, &messages, now, 0).unwrap();
+        assert!(text.starts_with("## ◌ 受け取り待ち"), "{text}");
+        assert!(text.contains("\n宛先: 窓口（7秒前に送信）\n"), "{text}");
+        assert!(text.contains("窓口がまだ受け取っていません"), "{text}");
+
+        store
+            .deliver(item.id, messages[0].id, "orchestrator")
+            .unwrap();
+        let item = store.show(item.id).unwrap();
+        assert_eq!(handling(&item), Some(Handling::Working));
+        let messages = store.conversation(item.id).unwrap();
+        let text = handling_detail(&item, &messages, None, 3).unwrap();
+        assert!(text.starts_with("## ⠸ 対応中\n受け取り: 窓口\n"), "{text}");
+        assert_eq!(Handling::Working.mark(3), "⠸ ");
+
+        let item = store
+            .reply(item.id, item.revision, "Done", "agent")
+            .unwrap();
+        assert_eq!(handling(&item), Some(Handling::Replied));
+        assert_eq!(Handling::Replied.mark(0), "● ");
+        // Writing again queues the new words even before the reply is read.
+        let item = store
+            .send_message(item.id, item.revision, "One more", "user")
+            .unwrap();
+        assert_eq!(handling(&item), Some(Handling::Queued));
+    }
+
+    #[test]
     fn next_actions_hold_only_the_users_turn_and_a_reply_passes_it_at_once() {
         let mut store = Sqlite::demo().unwrap();
         let item = store.add_with_body("Synthetic bound", "", "user").unwrap();
@@ -3103,7 +3289,13 @@ mod tests {
             .unwrap();
         let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
         assert!(screen.contains("自分（未送信）:Bにする"), "{screen}");
-        assert!(screen.contains("workerimpl-xの番"), "{screen}");
+        assert!(screen.contains("◌AI·"), "queued mark in the list: {screen}");
+        assert!(screen.contains("◌受け取り待ち│"), "{screen}");
+        let latest = desk.store.show(item.id).unwrap();
+        let messages = desk.store.conversation(item.id).unwrap();
+        let text = handling_detail(&latest, &messages, None, 0).unwrap();
+        assert!(text.contains("\n宛先: worker impl-x\n"), "{text}");
+        assert!(screen.contains("窓口がまだ届けていません"), "{screen}");
 
         let through = desk.store.conversation(item.id).unwrap()[0].id;
         assert_eq!(desk.store.deliver(item.id, through, "impl-x").unwrap(), 1);
@@ -3114,6 +3306,13 @@ mod tests {
             "{screen}"
         );
         assert!(!desk.store.show(item.id).unwrap().pending_message);
+        assert!(!screen.contains("◌AI·"), "{screen}");
+        assert!(screen.contains("⠋AI·"), "spinner in the list: {screen}");
+        assert!(screen.contains("⠋対応中│"), "{screen}");
+        assert!(screen.contains("受け取り:workerimpl-x"), "{screen}");
+        desk.tick(Instant::now());
+        let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
+        assert!(screen.contains("⠙AI·"), "the spinner turns: {screen}");
 
         // The worker's handback brings the item back to Next Actions.
         let latest = desk.store.show(item.id).unwrap();
