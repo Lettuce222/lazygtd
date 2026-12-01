@@ -151,6 +151,13 @@ stand: `◌` waits for the orchestrator (or the next run) to pick them up, a
 spinning `⠋` means an agent has them or is running, and `●` is an unread reply.
 Details spell it out with who has them and how long ago you wrote.
 
+The title stays the request as written; each box puts what matters there in
+front of it, so a long row clips the part you already know. `2 次の行動` leads
+with the first line of your turn (`your_turn`, set by `handback`) when there
+is one (`lazygtd を開き直して一覧を確かめる · 題名`), and `4 連絡待ち` with since
+when and on whom it waits (`11/24〜 who · 題名`, the year only when it is not
+this one's).
+
 The Agents pane (`エージェント`) sits on top of the boxes, as tall as half a
 box, as `4 連絡待ち` is. It lists each agent at work with the same marks: the
 orchestrator (`窓口`), each worker bound to an item (the first line of the
@@ -160,8 +167,9 @@ does now (`⠋ impl-x #52 · 届けて2分 · 題名`); a click on it selects th
 That much comes from the database alone. Open the TUI with
 `--watch-agents /absolute/path/to/claude` to also read `claude agents --json`
 every few seconds on its own thread, so rows show running sessions that are
-busy and the step each is on (`⠋ impl-x #52 · 実装する（2/4） · 題名`), read from
-its Claude Code task list. A slow or failing listing never holds the screen;
+busy and the step each is on (`⠋ impl-x #52 · 実装する（2/4） · ゴール`), read from
+its Claude Code task list; the goal in its tasks' `metadata.goal` (what the
+worker was given to do) takes the title's place when it has one. A slow or failing listing never holds the screen;
 the pane then says `一覧を読めません` and keeps the database's rows. In the
 conversation at the end of Details, your words sit on a raised background behind
 a thick blue `▌`, and the agent's behind a thin green `│`, so the turns stand
