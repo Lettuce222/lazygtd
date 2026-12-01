@@ -64,7 +64,9 @@ check; `lazygtd update` switches it back to the newest release.
   emacs-style keys edit at it: Ctrl+B/F or Left/Right move, Ctrl+A/E or
   Home/End go to the line ends, Ctrl+P/N or Up/Down change lines, Ctrl+H/D
   delete, Ctrl+K/U delete to the line ends, Ctrl+W deletes a word. `e` edits the body, `/` filters the current
-  box by title/body, and Ctrl+D/U or Page Down/Up scrolls the detail.
+  box by title/body, and Ctrl+D/U or Page Down/Up scrolls the detail. While the
+  reply box or the filter is open, Ctrl+D/U edit the text there, so only Page
+  Down/Up scroll the detail; its border names the keys that scroll right now.
   `f` then a number moves the task; `x`
   marks it done; `r` reloads; `?` shows help; `q` closes help or quits.
   Next Actions includes tasks that need your review, due confirmations, and active
