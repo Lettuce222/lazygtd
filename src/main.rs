@@ -76,9 +76,10 @@ const WAITING: usize = 3;
 const QUESTION_ROWS: usize = 3;
 /// The width of most popups.
 const POPUP_WIDTH: u16 = 64;
-/// The size of the Add Inbox item popup: twice as wide and three times as
-/// tall as the others, so a long item fits while it is typed.
-const ADD_POPUP: (u16, u16) = (POPUP_WIDTH * 2, 33);
+/// The size of the large popups (Add Inbox item, a question and its typed
+/// answer): twice as wide and three times as tall as the others, so a long
+/// item is typed and a long question read without cramped wrapping.
+const LARGE_POPUP: (u16, u16) = (POPUP_WIDTH * 2, 33);
 
 /// Whether the user is the one to move this open item next. Writing to the
 /// agent passes the turn to it until it replies or hands back.
@@ -210,6 +211,9 @@ struct Desk {
     edit_request: Option<Item>,
     question_scroll: u16,
     question_end: u16,
+    /// Lines Space, PageDown and Ctrl+D scroll a question by: what the popup
+    /// last showed, less two lines kept for context.
+    question_page: u16,
     /// 1 was pressed on an approval not read to its end yet.
     question_nudged: bool,
     /// Advances once per redraw tick so the "being handled" mark spins.
@@ -274,6 +278,7 @@ impl Desk {
             edit_request: None,
             question_scroll: 0,
             question_end: u16::MAX,
+            question_page: QUESTION_PAGE,
             question_nudged: false,
             mouse: true,
             hits: Hits::default(),
@@ -703,8 +708,8 @@ impl Desk {
         }
         if matches!(self.mode, Mode::Question(_)) && ctrl && !shift && !forbidden {
             match key.code {
-                KeyCode::Char('d') => self.scroll_question(i32::from(QUESTION_PAGE)),
-                KeyCode::Char('u') => self.scroll_question(-i32::from(QUESTION_PAGE)),
+                KeyCode::Char('d') => self.scroll_question(i32::from(self.question_page)),
+                KeyCode::Char('u') => self.scroll_question(-i32::from(self.question_page)),
                 _ => {}
             }
             return false;
@@ -909,9 +914,9 @@ impl Desk {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Desk,
                     KeyCode::PageDown | KeyCode::Char(' ') => {
-                        self.scroll_question(i32::from(QUESTION_PAGE))
+                        self.scroll_question(i32::from(self.question_page))
                     }
-                    KeyCode::PageUp => self.scroll_question(-i32::from(QUESTION_PAGE)),
+                    KeyCode::PageUp => self.scroll_question(-i32::from(self.question_page)),
                     KeyCode::Char('1')
                         if needs_full_read(q.kind) && self.question_scroll < self.question_end =>
                     {
@@ -2220,7 +2225,7 @@ impl Desk {
                     "",
                     draft,
                     &editor_hint("Enter: add", true),
-                    ADD_POPUP,
+                    LARGE_POPUP,
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2300,17 +2305,12 @@ impl Desk {
                 if let Some(q) = self.questions.iter().find(|q| q.id == *id) {
                     let hook = self.on_approval().map(|p| p.display().to_string());
                     let about = self.question_item(q.item_id);
+                    let rect = popup_rect_sized(area, LARGE_POPUP.0, LARGE_POPUP.1);
+                    let (width, height) = (rect.width, rect.height);
                     let (lines, shown) =
-                        question_lines(q, &about, hook.as_deref(), area.width.min(70) - 2);
+                        question_lines(q, &about, hook.as_deref(), width.saturating_sub(2));
                     self.shown_draft = shown;
-                    let width = area.width.min(70);
-                    let height = 21.min(area.height - 2);
-                    let rect = Rect::new(
-                        area.x + (area.width - width) / 2,
-                        area.y + (area.height - height) / 2,
-                        width,
-                        height,
-                    );
+                    self.question_page = height.saturating_sub(4).max(1);
                     let block = Block::bordered()
                         .title(q.kind.label())
                         .border_style(Style::new().fg(Color::Rgb(224, 175, 104)));
@@ -2506,7 +2506,7 @@ n / Esc: 拒否　c: 実行を中断"
                     "",
                     draft,
                     &editor_hint("Enter: 記録", true),
-                    (POPUP_WIDTH, 11),
+                    LARGE_POPUP,
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -3141,7 +3141,8 @@ fn question_lines(
     (lines, shown)
 }
 
-/// Lines a question popup scrolls by: Space, PageDown, Ctrl+D and back.
+/// Lines a question popup scrolls by (Space, PageDown, Ctrl+D and back)
+/// before it has been drawn; drawing sets the page to the popup's height.
 const QUESTION_PAGE: u16 = 14;
 
 /// Approving (1) waits until the whole question has been on screen.
@@ -4026,7 +4027,10 @@ mod tests {
         assert!(desk.question_nudged);
         // Space and Ctrl+D read on too: laptops have no PageDown key.
         desk.key(KeyEvent::from(KeyCode::Char(' ')));
-        assert_eq!(desk.question_scroll, QUESTION_PAGE.min(desk.question_end));
+        assert_eq!(
+            desk.question_scroll,
+            desk.question_page.min(desk.question_end)
+        );
         desk.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(desk.question_scroll, 0);
         for _ in 0..20 {
@@ -4473,6 +4477,50 @@ mod tests {
             popup_rect(Rect::new(0, 0, 200, 60), 11),
             Rect::new(68, 24, 64, 11)
         );
+    }
+
+    #[test]
+    fn question_and_its_typed_answer_are_as_large_as_the_add_dialog() {
+        let mut store = Sqlite::demo().unwrap();
+        let body = vec!["長い本文"; 80].join("\n");
+        let q = serde_json::json!({"kind": "worker", "title": "Synthetic ask", "body": body,
+            "choices": [{"id": 1, "label": "A", "recommended": true}]});
+        let id = store
+            .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+            .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        let sizes = [
+            (200, 60, Rect::new(36, 13, 128, 33)),
+            (100, 30, Rect::new(0, 0, 100, 30)),
+            (
+                MIN_WIDTH,
+                MIN_HEIGHT,
+                Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT),
+            ),
+        ];
+        for (width, height, expected) in sizes {
+            desk.open_question(id);
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| desk.draw(frame)).unwrap();
+            assert_eq!(desk.hits.popup, Some(expected), "{width}x{height}");
+            let b = term.backend().buffer();
+            assert_eq!(b[(expected.x, expected.y)].symbol(), "┌");
+            assert_eq!(
+                b[(expected.right() - 1, expected.bottom() - 1)].symbol(),
+                "┘"
+            );
+            // A page is what the popup shows, less two lines of context.
+            assert_eq!(desk.question_page, expected.height - 4);
+            desk.key(KeyEvent::from(KeyCode::Char(' ')));
+            assert_eq!(desk.question_scroll, expected.height - 4);
+        }
+        for (width, height, expected) in sizes {
+            desk.mode = Mode::QuestionText(id, false, Draft::default());
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| desk.draw(frame)).unwrap();
+            assert_eq!(desk.hits.popup, Some(expected), "{width}x{height}");
+        }
     }
 
     #[test]
