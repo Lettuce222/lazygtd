@@ -434,13 +434,7 @@ impl Desk {
             return;
         }
         if self.hits.detail.contains(at) {
-            self.detail_scroll = if down {
-                self.detail_scroll
-                    .saturating_add(WHEEL_ROWS)
-                    .min(self.detail_max)
-            } else {
-                self.detail_scroll.saturating_sub(WHEEL_ROWS)
-            };
+            self.scroll_detail(down, WHEEL_ROWS);
         } else if matches!(self.mode, Mode::Desk)
             && let Some(i) = self.hits.boxes.iter().position(|r| r.contains(at))
         {
@@ -459,6 +453,20 @@ impl Desk {
                 self.detail_scroll = 0;
             }
         }
+    }
+
+    fn scroll_detail(&mut self, down: bool, rows: u16) {
+        self.detail_scroll = if down {
+            self.detail_scroll.saturating_add(rows).min(self.detail_max)
+        } else {
+            self.detail_scroll.saturating_sub(rows)
+        };
+    }
+
+    /// An input field is open beside Details, with no popup over it. Its
+    /// emacs keys take Ctrl+D/U, so only PgDn/PgUp scroll Details there.
+    fn typing_beside_details(&self) -> bool {
+        matches!(self.mode, Mode::Compose(..) | Mode::Filter(_))
     }
 
     fn wheel_popup(&mut self, down: bool) {
@@ -615,17 +623,18 @@ impl Desk {
         if newline {
             return false;
         }
+        if self.typing_beside_details()
+            && !ctrl
+            && !forbidden
+            && matches!(key.code, KeyCode::PageDown | KeyCode::PageUp)
+        {
+            self.scroll_detail(key.code == KeyCode::PageDown, self.detail_page);
+            return false;
+        }
         if matches!(self.mode, Mode::Desk) && ctrl && !shift && !forbidden {
             match key.code {
-                KeyCode::Char('d') => {
-                    self.detail_scroll = self
-                        .detail_scroll
-                        .saturating_add(self.detail_page)
-                        .min(self.detail_max)
-                }
-                KeyCode::Char('u') => {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(self.detail_page)
-                }
+                KeyCode::Char('d') => self.scroll_detail(true, self.detail_page),
+                KeyCode::Char('u') => self.scroll_detail(false, self.detail_page),
                 KeyCode::Char('r') => {
                     self.status = match self.reload() {
                         Ok(()) => "Refreshed".into(),
@@ -1065,15 +1074,8 @@ impl Desk {
                         self.mode = Mode::EditBody(item.clone(), item.body.as_str().into());
                     }
                 }
-                KeyCode::PageDown => {
-                    self.detail_scroll = self
-                        .detail_scroll
-                        .saturating_add(self.detail_page)
-                        .min(self.detail_max)
-                }
-                KeyCode::PageUp => {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(self.detail_page)
-                }
+                KeyCode::PageDown => self.scroll_detail(true, self.detail_page),
+                KeyCode::PageUp => self.scroll_detail(false, self.detail_page),
                 KeyCode::Char('f') => {
                     if let Some(item) = self.picked() {
                         self.mode = Mode::Move(item.clone());
@@ -1906,7 +1908,7 @@ impl Desk {
                     inner.height,
                     lines,
                     inner.width,
-                    self.mouse,
+                    &scroll_keys(self.typing_beside_details(), self.mouse),
                 ))
                 .right_aligned(),
             );
@@ -2491,13 +2493,23 @@ fn format_task(item: &Item, today: &str) -> String {
 
 /// The Details footer when the text runs past the box: the shown lines out of
 /// all of them, and the keys that scroll, dropped first when the box is narrow.
-fn detail_position(scroll: u16, rows: u16, lines: usize, room: u16, wheel: bool) -> String {
+/// The keys that scroll Details now: an input field beside it takes Ctrl+D/U.
+fn scroll_keys(typing: bool, wheel: bool) -> String {
+    let keys = if typing {
+        "PgDn/PgUp"
+    } else {
+        "Ctrl+D/U PgDn/PgUp"
+    };
+    let wheel = if wheel { "・ホイール" } else { "" };
+    format!("{keys}{wheel}")
+}
+
+fn detail_position(scroll: u16, rows: u16, lines: usize, room: u16, keys: &str) -> String {
     let first = usize::from(scroll) + 1;
     let last = (usize::from(scroll) + usize::from(rows)).min(lines);
     let more = if last < lines { " ▼" } else { "" };
     let position = format!(" {first}-{last}/{lines}行{more} ");
-    let wheel = if wheel { "・ホイール" } else { "" };
-    let keys = format!("{position}Ctrl+D/U PgDn/PgUp{wheel}: スクロール ");
+    let keys = format!("{position}{keys}: スクロール ");
     if unicode_width::UnicodeWidthStr::width(keys.as_str()) + 2 <= usize::from(room) {
         keys
     } else {
@@ -4175,6 +4187,36 @@ mod tests {
             .unwrap();
         assert!(!footer.contains('▼'), "{footer}");
 
+        // In the reply field Ctrl+D/U edit the draft; PgDn/PgUp still scroll,
+        // and the border names only those.
+        desk.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        let before = desk.detail_scroll;
+        desk.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(desk.mode, Mode::Compose(..)));
+        for c in "ab".chars() {
+            press(&mut desk, c);
+        }
+        desk.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        desk.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(desk.detail_scroll, before);
+        let Mode::Compose(_, draft) = &desk.mode else {
+            panic!("{:?}", desk.mode)
+        };
+        assert_eq!(draft.as_str(), "b");
+        desk.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(desk.detail_scroll, before - page);
+        desk.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(desk.detail_scroll, before);
+        let screen = view_text(&mut desk, 120, 30);
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("▼ PgDn/PgUp・ホイール: スクロール")),
+            "{}",
+            screen.join("\n")
+        );
+        desk.key(KeyEvent::from(KeyCode::Esc));
+
         // A short item shows no position at all.
         press(&mut desk, 'j');
         let screen = view_text(&mut desk, 120, 30);
@@ -4184,14 +4226,21 @@ mod tests {
     #[test]
     fn details_position_drops_the_keys_when_narrow() {
         assert_eq!(
-            detail_position(0, 10, 25, 80, false),
+            detail_position(0, 10, 25, 80, &scroll_keys(false, false)),
             " 1-10/25行 ▼ Ctrl+D/U PgDn/PgUp: スクロール "
         );
         assert_eq!(
-            detail_position(0, 10, 25, 80, true),
+            detail_position(0, 10, 25, 80, &scroll_keys(false, true)),
             " 1-10/25行 ▼ Ctrl+D/U PgDn/PgUp・ホイール: スクロール "
         );
-        assert_eq!(detail_position(15, 10, 25, 20, true), " 16-25/25行 ");
+        assert_eq!(
+            detail_position(0, 10, 25, 80, &scroll_keys(true, true)),
+            " 1-10/25行 ▼ PgDn/PgUp・ホイール: スクロール "
+        );
+        assert_eq!(
+            detail_position(15, 10, 25, 20, &scroll_keys(false, true)),
+            " 16-25/25行 "
+        );
     }
 
     fn mouse_at(desk: &mut Desk, kind: MouseEventKind, (x, y): (u16, u16)) {
