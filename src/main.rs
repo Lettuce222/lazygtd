@@ -170,6 +170,8 @@ struct Desk {
     edit_request: Option<Item>,
     question_scroll: u16,
     question_end: u16,
+    /// 1 was pressed on an approval not read to its end yet.
+    question_nudged: bool,
     mode: Mode,
 }
 
@@ -213,6 +215,7 @@ impl Desk {
             edit_request: None,
             question_scroll: 0,
             question_end: u16::MAX,
+            question_nudged: false,
             mode: Mode::Desk,
         };
         desk.reload()?;
@@ -427,6 +430,14 @@ impl Desk {
             }
             return false;
         }
+        if matches!(self.mode, Mode::Question(_)) && ctrl && !shift && !forbidden {
+            match key.code {
+                KeyCode::Char('d') => self.scroll_question(i32::from(QUESTION_PAGE)),
+                KeyCode::Char('u') => self.scroll_question(-i32::from(QUESTION_PAGE)),
+                _ => {}
+            }
+            return false;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -626,24 +637,18 @@ impl Desk {
                 let q = &self.questions[index];
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Desk,
-                    KeyCode::PageDown => {
-                        self.question_scroll = self
-                            .question_scroll
-                            .saturating_add(14)
-                            .min(self.question_end)
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        self.scroll_question(i32::from(QUESTION_PAGE))
                     }
-                    KeyCode::PageUp => {
-                        self.question_scroll = self.question_scroll.saturating_sub(14)
-                    }
+                    KeyCode::PageUp => self.scroll_question(-i32::from(QUESTION_PAGE)),
                     KeyCode::Char('1')
-                        if matches!(
-                            q.kind,
-                            questions::Kind::Approval
-                                | questions::Kind::Permission
-                                | questions::Kind::Send
-                        ) && self.question_scroll < self.question_end =>
+                        if needs_full_read(q.kind) && self.question_scroll < self.question_end =>
                     {
-                        self.status = "PageDownで問いと選択肢の全文を確認してください".into()
+                        // Also shown in the popup's bottom border, where the eyes are.
+                        self.question_nudged = true;
+                        self.status =
+                            "承認はまだです: Space か PageDown で最後まで読むと、1 で承認できます"
+                                .into()
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
                         let next = self.questions[(index + 1) % self.questions.len()].id;
@@ -1073,7 +1078,15 @@ impl Desk {
     fn open_question(&mut self, id: i64) {
         self.question_scroll = 0;
         self.question_end = u16::MAX;
+        self.question_nudged = false;
         self.mode = Mode::Question(id);
+    }
+
+    fn scroll_question(&mut self, delta: i32) {
+        let next = (i32::from(self.question_scroll) + delta).clamp(0, i32::from(u16::MAX));
+        self.question_scroll = u16::try_from(next)
+            .unwrap_or(u16::MAX)
+            .min(self.question_end);
     }
 
     fn answer(&mut self, id: i64, answer: questions::Answer<'_>) {
@@ -1755,10 +1768,14 @@ impl Desk {
                     let width=area.width.min(70);let height=21.min(area.height-2);
                     let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
                     let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));
+                    let count=Paragraph::new(lines.clone()).block(block.clone()).wrap(Wrap{trim:false}).line_count(width-2);
+                    self.question_end=count.saturating_sub(height as usize).min(u16::MAX as usize) as u16;
+                    self.question_scroll=self.question_scroll.min(self.question_end);
+                    let (footer,warn)=question_footer(q.kind,self.question_end-self.question_scroll,self.question_nudged);
+                    let style=if warn{Style::new().fg(BG).bg(Color::Rgb(247,118,142))}else{Style::new().fg(Color::Rgb(224,175,104))};
+                    let block=block.title_bottom(Line::styled(footer,style).centered());
                     let paragraph=Paragraph::new(lines).style(BASE)
                         .block(block).wrap(Wrap{trim:false});
-                    self.question_end=paragraph.line_count(width-2).saturating_sub(height as usize).min(u16::MAX as usize) as u16;
-                    self.question_scroll=self.question_scroll.min(self.question_end);
                     f.render_widget(Clear,rect);
                     f.render_widget(paragraph.scroll((self.question_scroll,0)),rect);
                 }
@@ -2087,10 +2104,41 @@ fn question_lines(
         _ => "",
     };
     lines.push(Line::raw(""));
+    let answer = if needs_full_read(q.kind) {
+        "番号: 選んで答える（承認は最後まで読んでから）"
+    } else {
+        "番号: 選んで答える"
+    };
     lines.push(Line::raw(format!(
-        "番号: 選んで答える　j/k: 別の問い{text}　PgUp/PgDn: 読む　Esc: 戻る"
+        "{answer}　j/k: 別の問い{text}　Space/PgDn・PgUp: 読む　Esc: 戻る"
     )));
     (lines, shown)
+}
+
+/// Lines a question popup scrolls by: Space, PageDown, Ctrl+D and back.
+const QUESTION_PAGE: u16 = 14;
+
+/// Approving (1) waits until the whole question has been on screen.
+fn needs_full_read(kind: questions::Kind) -> bool {
+    matches!(
+        kind,
+        questions::Kind::Approval | questions::Kind::Permission | questions::Kind::Send
+    )
+}
+
+/// The question popup's bottom border: what is left to read, and whether 1
+/// approves yet. `warn` when 1 was pressed too early, so the refusal shows
+/// where the person is looking, not only in the status line.
+fn question_footer(kind: questions::Kind, remaining: u16, nudged: bool) -> (String, bool) {
+    match (needs_full_read(kind), remaining) {
+        (true, 0) => (" 読み終えました　1: 承認できます ".into(), false),
+        (true, n) => (
+            format!(" ↓ 残り {n} 行　Space/PgDn で最後まで読むと 1 で承認 "),
+            nudged,
+        ),
+        (false, 0) => (String::new(), false),
+        (false, n) => (format!(" ↓ 残り {n} 行　Space/PgDn: 読む "), false),
+    }
 }
 
 /// What the TUI was opened with besides the store.
@@ -2876,14 +2924,26 @@ mod tests {
         desk.open_question(send);
         view(&mut desk, 100, 44);
         // Not read to the end yet: 1 does not approve.
+        // Wide characters take two cells: compare without the padding.
+        let compact = |desk: &mut Desk| view(desk, 100, 44).join("\n").replace(' ', "");
+        let screen = compact(&mut desk);
+        assert!(screen.contains("最後まで読むと1で承認"), "{screen}");
         desk.key(KeyEvent::from(KeyCode::Char('1')));
         assert!(desk.status.contains("PageDown"), "{}", desk.status);
+        assert!(desk.question_nudged);
+        // Space and Ctrl+D read on too: laptops have no PageDown key.
+        desk.key(KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(desk.question_scroll, QUESTION_PAGE.min(desk.question_end));
+        desk.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(desk.question_scroll, 0);
         for _ in 0..20 {
-            desk.key(KeyEvent::from(KeyCode::PageDown));
+            desk.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
             view(&mut desk, 100, 44);
         }
         assert!(desk.question_end > 0);
         assert_eq!(desk.question_scroll, desk.question_end);
+        let screen = compact(&mut desk);
+        assert!(screen.contains("1:承認できます"), "{screen}");
         // Moving to another question starts it from the top again.
         desk.key(KeyEvent::from(KeyCode::Char('j')));
         assert!(matches!(desk.mode, Mode::Question(id) if id == other));
