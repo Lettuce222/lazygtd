@@ -97,6 +97,71 @@ pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
     out
 }
 
+/// One message of an item's conversation, as Details shows it.
+pub(crate) struct Turn<'a> {
+    pub user: bool,
+    /// Who wrote it, with where the user's words went.
+    pub label: &'a str,
+    pub body: &'a str,
+}
+
+/// The user's words: a thick bar and a raised background, like a prompt.
+const USER_BAR: Style = Style::new().fg(Color::Rgb(122, 162, 247));
+const USER_BG: Color = Color::Rgb(52, 59, 88);
+/// The agent's words: a thin green line on the plain background.
+const AGENT_BAR: Style = Style::new().fg(Color::Rgb(115, 145, 80));
+const AGENT_NAME: Style = Style::new()
+    .fg(Color::Rgb(158, 206, 106))
+    .add_modifier(Modifier::BOLD);
+
+/// The conversation as blocks the eye tells apart without reading: each
+/// message starts with its writer, every row carries a bar on the left (thick
+/// and blue on a raised background for the user, thin and green for the agent),
+/// and a blank row separates messages. Rows are wrapped here, not by the
+/// paragraph, so a wrapped row keeps its bar and its background.
+pub(crate) fn conversation(turns: &[Turn<'_>], inner_width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(inner_width);
+    let body_width = width.saturating_sub(2).max(1);
+    let mut out = Vec::new();
+    for (i, turn) in turns.iter().enumerate() {
+        if i > 0 {
+            out.push(Line::default());
+        }
+        let (bar, base) = if turn.user {
+            (
+                Span::styled("▌ ", USER_BAR.bg(USER_BG)),
+                Style::new().bg(USER_BG),
+            )
+        } else {
+            (Span::styled("│ ", AGENT_BAR), Style::default())
+        };
+        let name = if turn.user {
+            USER_BAR.bg(USER_BG).add_modifier(Modifier::BOLD)
+        } else {
+            AGENT_NAME
+        };
+        let header = Line::from(styled_inline(turn.label, name));
+        let body = markdown(turn.body, u16::try_from(body_width).unwrap_or(u16::MAX));
+        for line in std::iter::once(header).chain(body) {
+            for (used, spans) in wrap_cell(&line, body_width) {
+                let mut row = vec![bar.clone()];
+                row.extend(
+                    spans
+                        .into_iter()
+                        .map(|s| Span::styled(s.content, base.patch(s.style))),
+                );
+                if turn.user {
+                    // Fill to the border so the background reads as one block.
+                    let pad = width.saturating_sub(2 + used);
+                    row.push(Span::styled(" ".repeat(pad), base));
+                }
+                out.push(Line::from(row));
+            }
+        }
+    }
+    out
+}
+
 fn marker(line: &str) -> Option<(char, usize, &str)> {
     let s = line.trim_start_matches(' ');
     if line.len() - s.len() > 3 {
@@ -597,5 +662,66 @@ mod tests {
             .collect();
         assert_eq!(painted, expected);
         assert!(painted.len() >= 3);
+    }
+
+    #[test]
+    fn conversation_marks_each_writer_with_a_bar_and_the_user_with_a_background() {
+        use ratatui::{
+            buffer::Buffer,
+            layout::Rect,
+            widgets::{Block, Paragraph, Widget, Wrap},
+        };
+        let turns = [
+            Turn {
+                user: true,
+                label: "自分（未送信）",
+                body: "あいうえおかきくけこさしすせそ",
+            },
+            Turn {
+                user: false,
+                label: "エージェント",
+                body: "- 一つ目\n\n済み",
+            },
+        ];
+        let lines = conversation(&turns, 16);
+        let rows: Vec<_> = lines.iter().map(text).collect();
+        assert_eq!(
+            rows,
+            [
+                "▌ 自分（未送信）",
+                "▌ あいうえおかき",
+                "▌ くけこさしすせ",
+                "▌ そ            ",
+                "",
+                "│ エージェント",
+                "│ • 一つ目",
+                "│ ",
+                "│ 済み",
+            ]
+        );
+        // The paragraph adds no wrap of its own, so every row keeps its bar and
+        // the user's background reaches the right border.
+        let area = Rect::new(0, 0, 18, 11);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(lines)
+            .block(Block::bordered())
+            .wrap(Wrap { trim: false })
+            .render(area, &mut buffer);
+        for y in 1..5 {
+            assert_eq!(buffer[(1, y)].symbol(), "▌");
+            // The terminal paints a wide character's background over both of
+            // its cells, so only the cells that start a character count.
+            let mut x = 1;
+            while x < 17 {
+                assert_eq!(buffer[(x, y)].bg, USER_BG, "row {y} column {x}");
+                x += Span::raw(buffer[(x, y)].symbol()).width().max(1) as u16;
+            }
+            assert_eq!(x, 17, "row {y}");
+        }
+        assert_eq!(buffer[(1, 5)].symbol(), " ");
+        for y in 6..10 {
+            assert_eq!(buffer[(1, y)].symbol(), "│");
+            assert!((1..17).all(|x| buffer[(x, y)].bg != USER_BG), "row {y}");
+        }
     }
 }

@@ -1518,8 +1518,8 @@ impl Desk {
             let items = questions.into_iter().chain(task_items).collect::<Vec<_>>();
             f.render_widget(List::new(items).block(block), rect);
         }
-        let title = self.picked().map_or_else(
-            || "(empty box)".into(),
+        let (title, messages) = self.picked().map_or_else(
+            || ("(empty box)".into(), Vec::new()),
             |x| {
                 let who = if x.assignee == "agent" {
                     "エージェント"
@@ -1638,22 +1638,8 @@ impl Desk {
                 }
                 if !messages.is_empty() {
                     summary.push_str("\n\n## エージェントとの会話");
-                    for m in messages {
-                        let name = if m.role == "agent" {
-                            "エージェント".to_owned()
-                        } else if m.delivered_to.as_deref() == Some("orchestrator") {
-                            "自分（窓口に届けた）".to_owned()
-                        } else if let Some(to) = &m.delivered_to {
-                            format!("自分（{to} に届けた）")
-                        } else if m.run_id.is_none() {
-                            "自分（未送信）".to_owned()
-                        } else {
-                            "自分".to_owned()
-                        };
-                        summary.push_str(&format!("\n{name}: {}\n", m.body));
-                    }
                 }
-                summary
+                (summary, messages)
             },
         );
         let profile = if self.demo {
@@ -1671,7 +1657,21 @@ impl Desk {
             format!(" ! 問い {}（! で答える）", self.questions.len())
         };
         let inner = Block::bordered().inner(detail);
-        let styles = render::markdown(&title, inner.width);
+        let mut styles = render::markdown(&title, inner.width);
+        if !messages.is_empty() {
+            let labels: Vec<_> = messages.iter().map(speaker).collect();
+            let turns: Vec<_> = messages
+                .iter()
+                .zip(&labels)
+                .map(|(m, label)| render::Turn {
+                    user: m.role != "agent",
+                    label,
+                    body: &m.body,
+                })
+                .collect();
+            styles.push(Line::default());
+            styles.extend(render::conversation(&turns, inner.width));
+        }
         let paragraph = Paragraph::new(Text::from(styles))
             .style(BASE)
             .wrap(Wrap { trim: false });
@@ -1942,6 +1942,21 @@ fn handling(item: &Item) -> Option<Handling> {
         Some(Handling::Working)
     } else {
         None
+    }
+}
+
+/// Who wrote a message in Details, and where the user's words went.
+fn speaker(m: &talk::Message) -> String {
+    if m.role == "agent" {
+        "エージェント".to_owned()
+    } else if m.delivered_to.as_deref() == Some("orchestrator") {
+        "自分（窓口に届けた）".to_owned()
+    } else if let Some(to) = &m.delivered_to {
+        format!("自分（{to} に届けた）")
+    } else if m.run_id.is_none() {
+        "自分（未送信）".to_owned()
+    } else {
+        "自分".to_owned()
     }
 }
 
@@ -3359,7 +3374,8 @@ mod tests {
             .position(|i| i.id == item.id)
             .unwrap();
         let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
-        assert!(screen.contains("自分（未送信）:Bにする"), "{screen}");
+        assert!(screen.contains("▌自分（未送信）"), "{screen}");
+        assert!(screen.contains("▌Bにする"), "{screen}");
         assert!(screen.contains("◌AI·"), "queued mark in the list: {screen}");
         assert!(screen.contains("◌受け取り待ち│"), "{screen}");
         let latest = desk.store.show(item.id).unwrap();
@@ -3372,10 +3388,7 @@ mod tests {
         assert_eq!(desk.store.deliver(item.id, through, "impl-x").unwrap(), 1);
         desk.reload().unwrap();
         let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
-        assert!(
-            screen.contains("自分（impl-xに届けた）:Bにする"),
-            "{screen}"
-        );
+        assert!(screen.contains("▌自分（impl-xに届けた）"), "{screen}");
         assert!(!desk.store.show(item.id).unwrap().pending_message);
         assert!(!screen.contains("◌AI·"), "{screen}");
         assert!(screen.contains("⠋AI·"), "spinner in the list: {screen}");
