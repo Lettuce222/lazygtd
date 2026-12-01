@@ -25,6 +25,7 @@ No command: open TUI; --demo uses disposable in-memory data.
 --codex-review [--approved-note PATH] adds interactive Codex app-server review to --agent-config.\n\
 --claude-review shows live Claude questions/approval waits in Next Actions.\n\
 --on-approval /absolute/path/to/hook receives approvals given in the TUI (see docs/approval-hook.md).\n\
+--watch-agents /absolute/path/to/claude shows each session's state and step in the Agents pane.\n\
 Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE]...\n\
           edit-body ID REV (BODY | -) | retitle ID REV TITLE | move ID REV BOX\n\
           done ID REV | archive ID REV | reopen ID REV\n\
@@ -387,6 +388,7 @@ struct TuiOptions<'a> {
     review: Option<crate::review_agent::Provider>,
     note: Option<&'a str>,
     on_approval: Option<&'a str>,
+    agents: Option<&'a str>,
 }
 
 fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
@@ -433,6 +435,10 @@ fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
             }
             ["--on-approval", value, rest @ ..] if options.on_approval.is_none() => {
                 options.on_approval = Some(value);
+                rest
+            }
+            ["--watch-agents", value, rest @ ..] if options.agents.is_none() => {
+                options.agents = Some(value);
                 rest
             }
             _ => return Err("invalid or duplicate TUI options; see --help".into()),
@@ -493,7 +499,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 | "--codex-review"
                 | "--claude-review"
                 | "--approved-note"
-                | "--on-approval",
+                | "--on-approval"
+                | "--watch-agents",
             ..,
         ]
     ) {
@@ -571,6 +578,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 .on_approval
                 .map(|p| crate::agent::approval_hook_path(std::path::Path::new(p)))
                 .transpose()?;
+            let agents = options
+                .agents
+                .map(|p| crate::agent_pane::Watch::new(std::path::Path::new(p)))
+                .transpose()?;
             crate::tui(
                 Box::new(store),
                 demo,
@@ -580,6 +591,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
                     on_approval,
                     watcher,
                     review,
+                    agents,
                 },
             )?;
         }
