@@ -73,6 +73,11 @@ const NEXT: usize = 1;
 const WAITING: usize = 3;
 /// At most this many question rows sit above Next Actions.
 const QUESTION_ROWS: usize = 3;
+/// The width of most popups.
+const POPUP_WIDTH: u16 = 64;
+/// The size of the Add Inbox item popup: twice as wide and three times as
+/// tall as the others, so a long item fits while it is typed.
+const ADD_POPUP: (u16, u16) = (POPUP_WIDTH * 2, 33);
 
 /// Whether the user is the one to move this open item next. Writing to the
 /// agent passes the turn to it until it replies or hands back.
@@ -2016,7 +2021,7 @@ impl Desk {
                     "",
                     draft,
                     &editor_hint("Enter: add", true),
-                    11,
+                    ADD_POPUP,
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2029,7 +2034,7 @@ impl Desk {
                     "",
                     draft,
                     &editor_hint("Enter: save locally", true),
-                    11,
+                    (POPUP_WIDTH, 11),
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2042,7 +2047,7 @@ impl Desk {
                     "",
                     draft,
                     &editor_hint("Enter: save", true),
-                    11,
+                    (POPUP_WIDTH, 11),
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2055,7 +2060,7 @@ impl Desk {
                     "due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links= / workspace=\n",
                     draft,
                     "\nEnter: 保存　Esc: 取消",
-                    10,
+                    (POPUP_WIDTH, 10),
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2087,7 +2092,7 @@ impl Desk {
                     "",
                     draft,
                     &editor_hint("Enter: 追加", !*existing),
-                    11,
+                    (POPUP_WIDTH, 11),
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2302,7 +2307,7 @@ n / Esc: 拒否　c: 実行を中断"
                     "",
                     draft,
                     &editor_hint("Enter: 記録", true),
-                    11,
+                    (POPUP_WIDTH, 11),
                 );
                 self.hits.popup = Some(rect);
                 self.hits.field = Some(field);
@@ -2600,9 +2605,21 @@ fn editor_hint(action: &str, multiline: bool) -> String {
     }
 }
 
-/// A popup with fixed `head` and `foot` lines around an editable draft, with
-/// the terminal cursor at the draft's cursor. Returns the popup and the
-/// draft's field.
+/// Columns kept free at the right of a draft field `width` columns wide.
+///
+/// While an input method composes text (Japanese before conversion), the
+/// terminal draws the composing text itself, from the cursor rightwards over
+/// whatever cells are there, without wrapping. lazygtd is not told about it,
+/// so the text ran over the popup's right border and out of the popup. The
+/// draft wraps this many columns before the border instead, which leaves the
+/// composing text room to the right of the cursor.
+fn ime_room(width: u16) -> u16 {
+    (width / 4).min(24)
+}
+
+/// A popup of `(width, height)` with fixed `head` and `foot` lines around an
+/// editable draft, with the terminal cursor at the draft's cursor. Returns
+/// the popup and the draft's field.
 fn editor_popup(
     f: &mut Frame,
     area: Rect,
@@ -2610,18 +2627,19 @@ fn editor_popup(
     head: &str,
     draft: &Draft,
     foot: &str,
-    height: u16,
+    (width, height): (u16, u16),
 ) -> (Rect, Rect) {
-    let rect = popup_rect(area, height);
+    let rect = popup_rect_sized(area, width, height);
     let block = Block::bordered().title(title);
     let inner = block.inner(rect);
+    let field_width = inner.width - ime_room(inner.width);
     let head: Vec<Line> = head.lines().map(Line::from).collect();
     let foot: Vec<Line> = foot.lines().map(Line::from).collect();
     let rows = inner
         .height
         .saturating_sub((head.len() + foot.len()) as u16)
         .max(1);
-    let (mut body, (x, y)) = draft.view(inner.width, rows);
+    let (mut body, (x, y)) = draft.view(field_width, rows);
     body.resize(usize::from(rows), Line::default());
     let top = head.len() as u16;
     clear_popup(f, rect);
@@ -2630,7 +2648,7 @@ fn editor_popup(
         rect,
     );
     f.set_cursor_position((inner.x + x, inner.y + top + y));
-    (rect, Rect::new(inner.x, inner.y + top, inner.width, rows))
+    (rect, Rect::new(inner.x, inner.y + top, field_width, rows))
 }
 
 fn sidebar_collapsed(index: usize, selected: usize) -> bool {
@@ -2661,7 +2679,13 @@ fn sidebar_slots(sidebar: Rect, selected: usize) -> [Rect; BOXES.len()] {
 }
 
 fn popup_rect(area: Rect, height: u16) -> Rect {
-    let width = area.width.min(64);
+    popup_rect_sized(area, POPUP_WIDTH, height)
+}
+
+/// A popup of up to `width` by `height` centred in `area`, shrunk to fit it.
+fn popup_rect_sized(area: Rect, width: u16, height: u16) -> Rect {
+    let width = area.width.min(width);
+    let height = area.height.min(height);
     Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -4139,6 +4163,62 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(width, 40)).unwrap();
             term.draw(|frame| desk.draw(frame)).unwrap();
             assert_wide_cells_are_followed_by_blanks(term.backend().buffer());
+        }
+    }
+
+    #[test]
+    fn add_dialog_is_large_but_fits_a_small_terminal() {
+        let mut desk = Desk::demo();
+        press(&mut desk, 'c');
+        for (width, height, expected) in [
+            (200, 60, Rect::new(36, 13, 128, 33)),
+            (100, 30, Rect::new(0, 0, 100, 30)),
+            (
+                MIN_WIDTH,
+                MIN_HEIGHT,
+                Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT),
+            ),
+        ] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|frame| desk.draw(frame)).unwrap();
+            assert_eq!(desk.hits.popup, Some(expected), "{width}x{height}");
+            let b = term.backend().buffer();
+            assert_eq!(b[(expected.x, expected.y)].symbol(), "┌");
+            assert_eq!(
+                b[(expected.right() - 1, expected.bottom() - 1)].symbol(),
+                "┘"
+            );
+        }
+        // The other popups keep their size.
+        assert_eq!(
+            popup_rect(Rect::new(0, 0, 200, 60), 11),
+            Rect::new(68, 24, 64, 11)
+        );
+    }
+
+    #[test]
+    fn add_dialog_leaves_room_for_composing_text_before_the_border() {
+        // The terminal draws text being composed by an input method from
+        // the cursor rightwards over the cells there, so the cursor stays
+        // well left of the right border.
+        let text = "今日の会議の議題を三つ書いてから資料を集めて送るaz";
+        for (width, needed) in [(MIN_WIDTH, 16), (100, 24), (140, 24)] {
+            let mut desk = Desk::demo();
+            press(&mut desk, 'c');
+            for ch in text.chars().cycle().take(300) {
+                press(&mut desk, ch);
+                let mut term = Terminal::new(TestBackend::new(width, 40)).unwrap();
+                term.draw(|frame| desk.draw(frame)).unwrap();
+                let popup = desk.hits.popup.unwrap();
+                let border = popup.right() - 1;
+                let cursor = term.get_cursor_position().unwrap();
+                let room = border - cursor.x;
+                assert!(
+                    room > needed,
+                    "width {width}: {room} columns before the border"
+                );
+                assert_eq!(term.backend().buffer()[(border, cursor.y)].symbol(), "│");
+            }
         }
     }
 
