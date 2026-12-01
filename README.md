@@ -79,6 +79,18 @@ check; `lazygtd update` switches it back to the newest release.
   Waiting questions sit at the top of Next Actions, one row each, with the key
   that opens them and the item they are about (`! で答える: #12 題名「問い」`;
   later ones say how many `j` to press after `!`).
+  The mouse works too: a click picks the box or row under it, opens a
+  question row or the reply box, puts the cursor where an input field is
+  clicked, and picks rows or choices in the steps, done-items and move
+  popups. The wheel scrolls Details (or the question on top) and moves the
+  selection in a list. A click outside an open popup does nothing, and a
+  click elsewhere keeps an unsent reply open. The TUI asks only for clicks
+  and the wheel, not drags: hold Shift while dragging to select text in most
+  terminals (Ghostty, iTerm2 with its default settings, WezTerm, Alacritty;
+  Option in Terminal.app). Inside tmux with `mouse on`, a plain drag no longer
+  starts tmux's copy mode in lazygtd's pane, and Shift+drag selects with the
+  outer terminal instead (across panes). `M` turns the mouse off and on again
+  for the session, giving drags back to the terminal or tmux.
   See the [Japanese demo walkthrough](docs/spec-progress.md).
 
 ```text

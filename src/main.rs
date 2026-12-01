@@ -37,13 +37,13 @@ use std::{
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
@@ -137,6 +137,31 @@ enum Mode {
 /// How often the TUI checks background sessions.
 const BACKGROUND_POLL: Duration = Duration::from_secs(10);
 
+/// Rows one notch of the mouse wheel scrolls Details or a question.
+const WHEEL_ROWS: u16 = 3;
+
+/// What a question row in Next Actions opens when clicked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum QuestionRow {
+    LiveReview,
+    Question(i64),
+}
+
+/// Where the last frame drew what a click can land on, so a mouse event
+/// maps to what was on screen. Empty while the terminal is too small.
+#[derive(Default)]
+struct Hits {
+    boxes: [Rect; BOXES.len()],
+    /// Per box: what each question row opens, and the first task row shown.
+    lists: [(Vec<QuestionRow>, usize); BOXES.len()],
+    detail: Rect,
+    compose: Rect,
+    /// The popup on top; a click outside it does nothing.
+    popup: Option<Rect>,
+    /// The input field being typed in.
+    field: Option<Rect>,
+}
+
 struct Desk {
     entries: [Vec<Item>; BOXES.len()],
     store: Box<dyn Store>,
@@ -177,6 +202,10 @@ struct Desk {
     question_nudged: bool,
     /// Advances once per redraw tick so the "being handled" mark spins.
     spin: usize,
+    /// Whether the TUI asks the terminal for clicks and the wheel. Off lets
+    /// the terminal (or tmux) select text with a plain drag.
+    mouse: bool,
+    hits: Hits,
     mode: Mode,
 }
 
@@ -222,10 +251,20 @@ impl Desk {
             question_scroll: 0,
             question_end: u16::MAX,
             question_nudged: false,
+            mouse: true,
+            hits: Hits::default(),
             mode: Mode::Desk,
         };
         desk.reload()?;
         Ok(desk)
+    }
+
+    /// What each row of `question_rows` opens.
+    fn question_targets(&self) -> Vec<QuestionRow> {
+        let live = self.live_review.as_ref().map(|_| QuestionRow::LiveReview);
+        live.into_iter()
+            .chain(self.questions.iter().map(|q| QuestionRow::Question(q.id)))
+            .collect()
     }
 
     /// "#ID 題名" of an item a question is about, or a label when it has none.
@@ -374,6 +413,167 @@ impl Desk {
         self.selected_row = 0;
         if clear && let Err(e) = self.reload() {
             self.status = e.to_string();
+        }
+    }
+
+    /// A click moves the focus to what was under it; the wheel scrolls
+    /// Details or the question on top, and moves the selection in a list.
+    /// Hits come from the last frame drawn.
+    fn mouse(&mut self, event: MouseEvent) {
+        let at = Position::new(event.column, event.row);
+        let down = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => return self.click(at),
+            MouseEventKind::ScrollDown => true,
+            MouseEventKind::ScrollUp => false,
+            _ => return,
+        };
+        if let Some(popup) = self.hits.popup {
+            if popup.contains(at) {
+                self.wheel_popup(down);
+            }
+            return;
+        }
+        if self.hits.detail.contains(at) {
+            self.detail_scroll = if down {
+                self.detail_scroll
+                    .saturating_add(WHEEL_ROWS)
+                    .min(self.detail_max)
+            } else {
+                self.detail_scroll.saturating_sub(WHEEL_ROWS)
+            };
+        } else if matches!(self.mode, Mode::Desk)
+            && let Some(i) = self.hits.boxes.iter().position(|r| r.contains(at))
+        {
+            if i != self.selected_box {
+                self.select(i);
+                return;
+            }
+            let len = self.entries[i].len();
+            let row = if down {
+                (self.selected_row + 1).min(len.saturating_sub(1))
+            } else {
+                self.selected_row.saturating_sub(1)
+            };
+            if row != self.selected_row {
+                self.selected_row = row;
+                self.detail_scroll = 0;
+            }
+        }
+    }
+
+    fn wheel_popup(&mut self, down: bool) {
+        match &mut self.mode {
+            Mode::Question(_) => {
+                let rows = i32::from(WHEEL_ROWS);
+                self.scroll_question(if down { rows } else { -rows })
+            }
+            Mode::Closed(items, row) => {
+                *row = if down {
+                    (*row + 1).min(items.len().saturating_sub(1))
+                } else {
+                    row.saturating_sub(1)
+                }
+            }
+            Mode::Steps(id, row) => {
+                let count = self.store.steps(*id).map_or(0, |steps| steps.len());
+                *row = if down {
+                    (*row + 1).min(count.saturating_sub(1))
+                } else {
+                    row.saturating_sub(1)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, at: Position) {
+        if let Some(field) = self.hits.field
+            && field.contains(at)
+        {
+            if let Some((draft, _, _)) = self.draft_mut() {
+                draft.click(field.width, field.height, at.x - field.x, at.y - field.y);
+            }
+            return;
+        }
+        if let Some(popup) = self.hits.popup {
+            if popup.contains(at) {
+                self.click_popup(popup, at);
+            }
+            return;
+        }
+        match &self.mode {
+            Mode::Desk => {}
+            Mode::Compose(_, draft) if !self.hits.compose.contains(at) => {
+                if !draft.trim().is_empty() {
+                    self.status = "書きかけの返事があります。Enter で送るか Esc で取り消してから選んでください".into();
+                    return;
+                }
+                self.mode = Mode::Desk;
+            }
+            _ => return,
+        }
+        if self.hits.compose.contains(at) {
+            self.key(KeyEvent::from(KeyCode::Enter));
+            return;
+        }
+        let Some(i) = self.hits.boxes.iter().position(|r| r.contains(at)) else {
+            return;
+        };
+        let (questions, offset) = std::mem::take(&mut self.hits.lists[i]);
+        let rect = self.hits.boxes[i];
+        // Rows inside the border; a click on the border only picks the box.
+        let row =
+            (at.y > rect.y && at.y + 1 < rect.bottom()).then(|| usize::from(at.y - rect.y - 1));
+        match row.and_then(|row| questions.get(row).copied()) {
+            Some(QuestionRow::LiveReview) => {
+                self.note_visible = false;
+                self.mode = Mode::LiveReview;
+                return;
+            }
+            Some(QuestionRow::Question(id)) => return self.open_question(id),
+            None => {}
+        }
+        if i != self.selected_box {
+            self.select(i);
+        }
+        if let Some(row) = row.map(|row| offset + row - questions.len())
+            && row < self.entries[i].len()
+            && row != self.selected_row
+        {
+            self.selected_row = row;
+            self.detail_scroll = 0;
+        }
+    }
+
+    fn click_popup(&mut self, popup: Rect, at: Position) {
+        let inner = Block::bordered().inner(popup);
+        if !inner.contains(at) {
+            return;
+        }
+        let (dx, dy) = (at.x - inner.x, at.y - inner.y);
+        match &mut self.mode {
+            Mode::Closed(items, row) => {
+                let (from, lines) = closed_lines(items, *row);
+                if let Some(line) = wrapped_line(&lines, inner.width, dy) {
+                    *row = from + line;
+                }
+            }
+            Mode::Steps(id, row) => {
+                let steps = self.store.steps(*id).unwrap_or_default();
+                let (from, lines) = step_lines(&steps, *row);
+                if let Some(line) = wrapped_line(&lines, inner.width, dy) {
+                    *row = from + line;
+                }
+            }
+            Mode::Move(item) => {
+                let lines = move_lines(item);
+                if let Some(line) = wrapped_line(&lines, inner.width, dy)
+                    && let Some(key) = choice_at(&lines[line], dx)
+                {
+                    self.key(KeyEvent::from(KeyCode::Char(key)));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -770,6 +970,14 @@ impl Desk {
                     self.status = "エージェント実行が終わってから終了できます".into()
                 }
                 KeyCode::Char('?') => self.mode = Mode::Help,
+                KeyCode::Char('M') => {
+                    self.mouse = !self.mouse;
+                    self.status = if self.mouse {
+                        "マウス: オン（クリックで選び、ホイールでスクロール。M で切る）".into()
+                    } else {
+                        "マウス: オフ（ドラッグで文字を選べます。M で戻す）".into()
+                    };
+                }
                 KeyCode::Char('c') => self.mode = Mode::Add(Draft::default()),
                 KeyCode::Enter => {
                     if let Some(item) = self.picked() {
@@ -1422,6 +1630,7 @@ impl Desk {
 
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
+        self.hits = Hits::default();
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             f.render_widget(
                 Paragraph::new(
@@ -1443,6 +1652,7 @@ impl Desk {
             .into_iter()
             .enumerate()
         {
+            self.hits.boxes[i] = rect;
             let selected = i == self.selected_box;
             let total = self.entries[i].len();
             let position = if selected && total > 0 {
@@ -1463,18 +1673,22 @@ impl Desk {
             let capacity = rect.height.saturating_sub(2) as usize;
             // One row per waiting question, naming its item and the key that
             // answers it; keep at least one row for the selected task.
-            let mut question_rows = if i == NEXT {
-                self.question_rows()
+            let (mut question_rows, mut question_targets) = if i == NEXT {
+                (self.question_rows(), self.question_targets())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let room = capacity.saturating_sub(usize::from(selected));
             if question_rows.len() > room.min(QUESTION_ROWS) {
                 let shown = room.min(QUESTION_ROWS).saturating_sub(1);
                 let rest = question_rows.len() - shown;
                 question_rows.truncate(shown);
+                // Clicking the "more" row opens the first question not listed.
+                let more = question_targets[shown];
+                question_targets.truncate(shown);
                 if room > 0 {
                     question_rows.push(format!("! ほか {rest} 件の問い（! で開き、j/k で順に）"));
+                    question_targets.push(more);
                 }
             }
             let capacity = capacity.saturating_sub(question_rows.len());
@@ -1483,6 +1697,7 @@ impl Desk {
             } else {
                 0
             };
+            self.hits.lists[i] = (question_targets, offset);
             let task_items = self.entries[i]
                 .iter()
                 .enumerate()
@@ -1656,6 +1871,8 @@ impl Desk {
         } else {
             format!(" ! 問い {}（! で答える）", self.questions.len())
         };
+        self.hits.detail = detail;
+        self.hits.compose = compose;
         let inner = Block::bordered().inner(detail);
         let mut styles = render::markdown(&title, inner.width);
         if !messages.is_empty() {
@@ -1689,6 +1906,7 @@ impl Desk {
                     inner.height,
                     lines,
                     inner.width,
+                    self.mouse,
                 ))
                 .right_aligned(),
             );
@@ -1723,6 +1941,7 @@ impl Desk {
                 let inner = Block::bordered().inner(compose);
                 let (lines, (x, y)) = draft.view(inner.width, inner.height);
                 f.set_cursor_position((inner.x + x, inner.y + y));
+                self.hits.field = Some(inner);
                 (Text::from(lines), true)
             }
             _ if self.picked().is_some() => ("Enter: 指示・返事を書く".into(), false),
@@ -1762,6 +1981,7 @@ impl Desk {
                 let room = footer.width.saturating_sub(1 + hint.len() as u16);
                 let (mut lines, (x, _)) = query.view(room, 1);
                 f.set_cursor_position((footer.x + 1 + x, footer.y + 1));
+                self.hits.field = Some(Rect::new(footer.x + 1, footer.y + 1, room, 1));
                 let mut spans = vec![Span::raw("/")];
                 spans.extend(lines.remove(0).spans);
                 spans.push(Span::raw(hint));
@@ -1783,115 +2003,311 @@ impl Desk {
         );
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
-            Mode::Help => popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\n?: help   q: close this panel or quit".into(), 10),
-            Mode::Add(draft) => editor_popup(f, area, "Add Inbox item", "", draft, &editor_hint("Enter: add", true), 11),
-            Mode::Instruct(_,draft) => editor_popup(f,area,"Agent instructions","",draft,&editor_hint("Enter: save locally", true),11),
-            Mode::EditBody(_,draft)=>editor_popup(f,area,"Edit body","",draft,&editor_hint("Enter: save", true),11),
-            Mode::Plan(_,draft)=>editor_popup(f,area,"項目の情報","due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links= / workspace=\n",draft,"\nEnter: 保存　Esc: 取消",10),
-            Mode::Steps(id,row)=>{
-                let steps=self.store.steps(*id).unwrap_or_default();
-                let from=row.saturating_sub(6).min(steps.len().saturating_sub(1));
-                let lines=steps.iter().enumerate().skip(from).take(9).map(|(i,s)|format!("{} [{}] #{} {}",if i==*row{">"}else{" "},s.state,s.id,s.title)).collect::<Vec<_>>().join("\n");
-                popup(f,area,"プロジェクトのステップ",format!("{lines}\n\nc: 作る　a: 既存IDを追加　d: 外す　x: 完了\nJ/K: 順序　j/k: 選択　Esc: 戻る"),16)
+            Mode::Help => {
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\n?: help   q: close this panel or quit".into(), 11));
             }
-            Mode::StepInput(_,_,existing,draft)=>editor_popup(f,area,if *existing {"追加するタスクID"}else{"ステップを作る"},"",draft,&editor_hint("Enter: 追加", !*existing),11),
-            Mode::Question(id)=>{
-                if let Some(q)=self.questions.iter().find(|q|q.id==*id){
-                    let hook=self.on_approval().map(|p|p.display().to_string());
-                    let about=self.question_item(q.item_id);
-                    let (lines,shown)=question_lines(q,&about,hook.as_deref(),area.width.min(70)-2);
-                    self.shown_draft=shown;
-                    let width=area.width.min(70);let height=21.min(area.height-2);
-                    let rect=Rect::new(area.x+(area.width-width)/2,area.y+(area.height-height)/2,width,height);
-                    let block=Block::bordered().title(q.kind.label()).border_style(Style::new().fg(Color::Rgb(224,175,104)));
-                    let count=Paragraph::new(lines.clone()).block(block.clone()).wrap(Wrap{trim:false}).line_count(width-2);
-                    self.question_end=count.saturating_sub(height as usize).min(u16::MAX as usize) as u16;
-                    self.question_scroll=self.question_scroll.min(self.question_end);
-                    let (footer,warn)=question_footer(q.kind,self.question_end-self.question_scroll,self.question_nudged);
-                    let style=if warn{Style::new().fg(BG).bg(Color::Rgb(247,118,142))}else{Style::new().fg(Color::Rgb(224,175,104))};
-                    let block=block.title_bottom(Line::styled(footer,style).centered());
-                    let paragraph=Paragraph::new(lines).style(BASE)
-                        .block(block).wrap(Wrap{trim:false});
-                    clear_popup(f, rect);
-                    f.render_widget(paragraph.scroll((self.question_scroll,0)),rect);
+            Mode::Add(draft) => {
+                let (rect, field) = editor_popup(
+                    f,
+                    area,
+                    "Add Inbox item",
+                    "",
+                    draft,
+                    &editor_hint("Enter: add", true),
+                    11,
+                );
+                self.hits.popup = Some(rect);
+                self.hits.field = Some(field);
+            }
+            Mode::Instruct(_, draft) => {
+                let (rect, field) = editor_popup(
+                    f,
+                    area,
+                    "Agent instructions",
+                    "",
+                    draft,
+                    &editor_hint("Enter: save locally", true),
+                    11,
+                );
+                self.hits.popup = Some(rect);
+                self.hits.field = Some(field);
+            }
+            Mode::EditBody(_, draft) => {
+                let (rect, field) = editor_popup(
+                    f,
+                    area,
+                    "Edit body",
+                    "",
+                    draft,
+                    &editor_hint("Enter: save", true),
+                    11,
+                );
+                self.hits.popup = Some(rect);
+                self.hits.field = Some(field);
+            }
+            Mode::Plan(_, draft) => {
+                let (rect, field) = editor_popup(
+                    f,
+                    area,
+                    "項目の情報",
+                    "due=YYYY-MM-DD / 空で解除\n連絡待ち: follow_up= / who= / then= / watch=\nプロジェクト: outcome= / short=　共通: links= / workspace=\n",
+                    draft,
+                    "\nEnter: 保存　Esc: 取消",
+                    10,
+                );
+                self.hits.popup = Some(rect);
+                self.hits.field = Some(field);
+            }
+            Mode::Steps(id, row) => {
+                let steps = self.store.steps(*id).unwrap_or_default();
+                let lines = step_lines(&steps, *row).1.join("\n");
+                {
+                    self.hits.popup = Some(popup(
+                        f,
+                        area,
+                        "プロジェクトのステップ",
+                        format!(
+                            "{lines}\n\nc: 作る　a: 既存IDを追加　d: 外す　x: 完了\nJ/K: 順序　j/k: 選択　Esc: 戻る"
+                        ),
+                        16,
+                    ));
                 }
             }
-            Mode::Closed(items,row)=>{
-                let from=row.saturating_sub(5);
-                let mut text=items.iter().enumerate().skip(from).take(8).map(|(i,x)|format!("{} #{} [{}] {}",if i==*row{">"}else{" "},x.id,if x.archived{"archived"}else{"done"},x.title)).collect::<Vec<_>>().join("\n");
-                if items.is_empty(){ text="済んだ項目はありません".into(); }
-                if let Some(x)=items.get(*row){
-                    let body=x.body.lines().take(8).collect::<Vec<_>>().join("\n");
-                    text.push_str(&format!("\n\n## #{} {}\n箱: {}{}\n\n{body}",x.id,x.title,x.box_id,x.planning.source.as_ref().map(|s|format!("\n出どころ: {s}")).unwrap_or_default()));
+            Mode::StepInput(_, _, existing, draft) => {
+                let (rect, field) = editor_popup(
+                    f,
+                    area,
+                    if *existing {
+                        "追加するタスクID"
+                    } else {
+                        "ステップを作る"
+                    },
+                    "",
+                    draft,
+                    &editor_hint("Enter: 追加", !*existing),
+                    11,
+                );
+                self.hits.popup = Some(rect);
+                self.hits.field = Some(field);
+            }
+            Mode::Question(id) => {
+                if let Some(q) = self.questions.iter().find(|q| q.id == *id) {
+                    let hook = self.on_approval().map(|p| p.display().to_string());
+                    let about = self.question_item(q.item_id);
+                    let (lines, shown) =
+                        question_lines(q, &about, hook.as_deref(), area.width.min(70) - 2);
+                    self.shown_draft = shown;
+                    let width = area.width.min(70);
+                    let height = 21.min(area.height - 2);
+                    let rect = Rect::new(
+                        area.x + (area.width - width) / 2,
+                        area.y + (area.height - height) / 2,
+                        width,
+                        height,
+                    );
+                    let block = Block::bordered()
+                        .title(q.kind.label())
+                        .border_style(Style::new().fg(Color::Rgb(224, 175, 104)));
+                    let count = Paragraph::new(lines.clone())
+                        .block(block.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width - 2);
+                    self.question_end =
+                        count.saturating_sub(height as usize).min(u16::MAX as usize) as u16;
+                    self.question_scroll = self.question_scroll.min(self.question_end);
+                    let (footer, warn) = question_footer(
+                        q.kind,
+                        self.question_end - self.question_scroll,
+                        self.question_nudged,
+                    );
+                    let style = if warn {
+                        Style::new().fg(BG).bg(Color::Rgb(247, 118, 142))
+                    } else {
+                        Style::new().fg(Color::Rgb(224, 175, 104))
+                    };
+                    let block = block.title_bottom(Line::styled(footer, style).centered());
+                    let paragraph = Paragraph::new(lines)
+                        .style(BASE)
+                        .block(block)
+                        .wrap(Wrap { trim: false });
+                    clear_popup(f, rect);
+                    f.render_widget(paragraph.scroll((self.question_scroll, 0)), rect);
+                    self.hits.popup = Some(rect);
+                }
+            }
+            Mode::Closed(items, row) => {
+                let mut text = closed_lines(items, *row).1.join("\n");
+                if items.is_empty() {
+                    text = "済んだ項目はありません".into();
+                }
+                if let Some(x) = items.get(*row) {
+                    let body = x.body.lines().take(8).collect::<Vec<_>>().join("\n");
+                    text.push_str(&format!(
+                        "\n\n## #{} {}\n箱: {}{}\n\n{body}",
+                        x.id,
+                        x.title,
+                        x.box_id,
+                        x.planning
+                            .source
+                            .as_ref()
+                            .map(|s| format!("\n出どころ: {s}"))
+                            .unwrap_or_default()
+                    ));
                 }
                 text.push_str("\n\nj/k: 選ぶ　Esc / 0: 戻る（読むだけ。reopen は CLI）");
-                popup(f,area,"済んだ項目",text,24)
+                {
+                    self.hits.popup = Some(popup(f, area, "済んだ項目", text, 24));
+                }
             }
-            Mode::Artifacts=>popup(f,area,"成果物（デモ）","report.md\n\n## 試作の確認結果\nタイトルと本文からタスクを作成できました。\n次は、実行結果を「次の行動」で確認してください。\n\nEsc: 閉じる".into(),10),
+            Mode::Artifacts => {
+                self.hits.popup = Some(popup(f,area,"成果物（デモ）","report.md\n\n## 試作の確認結果\nタイトルと本文からタスクを作成できました。\n次は、実行結果を「次の行動」で確認してください。\n\nEsc: 閉じる".into(),10));
+            }
             Mode::LiveReview => {
                 self.note_visible = false;
                 if let Some(notice) = &self.live_review {
-                    let remaining = notice.deadline.saturating_duration_since(Instant::now()).as_secs();
-                    let base = format!("{} / 残り {remaining} 秒
-", notice.provider);
+                    let remaining = notice
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
+                    let base = format!(
+                        "{} / 残り {remaining} 秒
+",
+                        notice.provider
+                    );
                     let height = area.height.saturating_sub(4).min(32);
                     let width = area.width.min(64).saturating_sub(2);
-                    let note = self.review_settings.as_ref().and_then(|c| c.note.as_deref());
+                    let note = self
+                        .review_settings
+                        .as_ref()
+                        .and_then(|c| c.note.as_deref());
                     let detail = notice.detail.as_deref().unwrap_or("");
-                    let mut body = format!("{base}\n要求: {}\n{detail}\nこの画面では実行権限は与えません。\nn / Esc: 拒否　c: 実行を中断", notice.method);
-                    if notice.method == "item/tool/call" && let Some(note) = note {
-                        let destination = self.agent_config.as_ref().map_or_else(String::new, agent::Config::destination);
-                        let candidate = format!("{base}送信先: {destination}
+                    let mut body = format!(
+                        "{base}\n要求: {}\n{detail}\nこの画面では実行権限は与えません。\nn / Esc: 拒否　c: 実行を中断",
+                        notice.method
+                    );
+                    if notice.method == "item/tool/call"
+                        && let Some(note) = note
+                    {
+                        let destination = self
+                            .agent_config
+                            .as_ref()
+                            .map_or_else(String::new, agent::Config::destination);
+                        let candidate = format!(
+                            "{base}送信先: {destination}
 {}
 
 {}
 
 y: この全文を一度だけ送信
-n / Esc: 拒否　c: 実行を中断", note.path().display(), note.content());
-                        self.note_visible = Paragraph::new(candidate.as_str()).wrap(Wrap { trim:false })
-                            .line_count(width) <= usize::from(height.saturating_sub(2));
-                        body = if self.note_visible { candidate } else {
-                            format!("{base}
+n / Esc: 拒否　c: 実行を中断",
+                            note.path().display(),
+                            note.content()
+                        );
+                        self.note_visible = Paragraph::new(candidate.as_str())
+                            .wrap(Wrap { trim: false })
+                            .line_count(width)
+                            <= usize::from(height.saturating_sub(2));
+                        body = if self.note_visible {
+                            candidate
+                        } else {
+                            format!(
+                                "{base}
 メモ全文が見えないため許可できません。
 端末を広げるか拒否してください。
-n / Esc: 拒否　c: 実行を中断")
+n / Esc: 拒否　c: 実行を中断"
+                            )
                         };
                     }
-                    popup(f,area,"エージェントの承認待ち",body,height);
+                    {
+                        self.hits.popup =
+                            Some(popup(f, area, "エージェントの承認待ち", body, height));
+                    };
                 }
             }
-            Mode::SendConfirm(item,prompt)=>{
+            Mode::SendConfirm(item, prompt) => {
                 // Show the workspace this item will use, not the default one.
-                let resolved = match self.agent_config.as_ref().map(|c| agent::resolve(&*self.store, item, c)).transpose() {
+                let resolved = match self
+                    .agent_config
+                    .as_ref()
+                    .map(|c| agent::resolve(&*self.store, item, c))
+                    .transpose()
+                {
                     Ok(config) => config,
                     Err(e) => {
                         self.can_confirm = false;
-                        popup(f,area,"外部送信の確認",format!("送信できません: {e}\nEsc: 戻る"),8);
+                        {
+                            self.hits.popup = Some(popup(
+                                f,
+                                area,
+                                "外部送信の確認",
+                                format!("送信できません: {e}\nEsc: 戻る"),
+                                8,
+                            ));
+                        };
                         return;
                     }
                 };
-                let destination=resolved.as_ref().map_or_else(String::new,agent::Config::destination);
-                let scope=if self.review_settings.as_ref().is_some_and(|s| s.note.is_some()) {
+                let destination = resolved
+                    .as_ref()
+                    .map_or_else(String::new, agent::Config::destination);
+                let scope = if self
+                    .review_settings
+                    .as_ref()
+                    .is_some_and(|s| s.note.is_some())
+                {
                     "ファイル読み取り: 無効を要求。指定メモは別の確認が必要".into()
                 } else {
-                    resolved.as_ref().map_or_else(String::new, agent::Config::launch_summary)
+                    resolved
+                        .as_ref()
+                        .map_or_else(String::new, agent::Config::launch_summary)
                 };
-                let history = resolved.as_ref().and_then(agent::Config::history_warning).unwrap_or("");
-                let review = self.review_settings.as_ref().map_or_else(String::new, |s| format!("\n{}（対話確認つき）", s.provider.label()));
-                let preview=format!("送信先: {destination}\n{scope}{review}\n{}{}\n\n{prompt}",agent::TRUST_WARNING, if history.is_empty() { String::new() } else { format!("\n{history}") });
-                let w=area.width.min(64).saturating_sub(2);
-                let height=area.height.saturating_sub(4).min(28);
-                let paragraph=Paragraph::new(preview.as_str()).wrap(Wrap{trim:false});
-                self.can_confirm=paragraph.line_count(w)+4 <= usize::from(height);
-                let message=if self.can_confirm {
+                let history = resolved
+                    .as_ref()
+                    .and_then(agent::Config::history_warning)
+                    .unwrap_or("");
+                let review = self.review_settings.as_ref().map_or_else(String::new, |s| {
+                    format!("\n{}（対話確認つき）", s.provider.label())
+                });
+                let preview = format!(
+                    "送信先: {destination}\n{scope}{review}\n{}{}\n\n{prompt}",
+                    agent::TRUST_WARNING,
+                    if history.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{history}")
+                    }
+                );
+                let w = area.width.min(64).saturating_sub(2);
+                let height = area.height.saturating_sub(4).min(28);
+                let paragraph = Paragraph::new(preview.as_str()).wrap(Wrap { trim: false });
+                self.can_confirm = paragraph.line_count(w) + 4 <= usize::from(height);
+                let message = if self.can_confirm {
                     format!("{preview}\n\ny: この内容で送信　Esc: 未送信のまま戻る")
                 } else {
-                    format!("送信先: {destination}\n\n全文をこの画面に表示できないため送信しません。\nagent-preview で全文を確認し、agent-run を使ってください。\nEsc: 戻る")
+                    format!(
+                        "送信先: {destination}\n\n全文をこの画面に表示できないため送信しません。\nagent-preview で全文を確認し、agent-run を使ってください。\nEsc: 戻る"
+                    )
                 };
-                popup(f,area,"外部送信の確認",message,height);
+                {
+                    self.hits.popup = Some(popup(f, area, "外部送信の確認", message, height));
+                };
             }
-            Mode::QuestionText(_,_,draft)=>editor_popup(f,area,"問いへの回答","",draft,&editor_hint("Enter: 記録", true),11),
-            Mode::Move(item) => popup(f, area, "Move item", format!("#{}: {}\n1 Inbox  2 次の行動  3 プロジェクト\n4 連絡待ち  5 いつか  6 資料\n9: カレンダーに入れる（次の行動）\nEsc: cancel", item.id, item.title), 8),
+            Mode::QuestionText(_, _, draft) => {
+                let (rect, field) = editor_popup(
+                    f,
+                    area,
+                    "問いへの回答",
+                    "",
+                    draft,
+                    &editor_hint("Enter: 記録", true),
+                    11,
+                );
+                self.hits.popup = Some(rect);
+                self.hits.field = Some(field);
+            }
+            Mode::Move(item) => {
+                self.hits.popup = Some(popup(f, area, "Move item", move_lines(item).join("\n"), 8));
+            }
         }
     }
 }
@@ -2075,17 +2491,93 @@ fn format_task(item: &Item, today: &str) -> String {
 
 /// The Details footer when the text runs past the box: the shown lines out of
 /// all of them, and the keys that scroll, dropped first when the box is narrow.
-fn detail_position(scroll: u16, rows: u16, lines: usize, room: u16) -> String {
+fn detail_position(scroll: u16, rows: u16, lines: usize, room: u16, wheel: bool) -> String {
     let first = usize::from(scroll) + 1;
     let last = (usize::from(scroll) + usize::from(rows)).min(lines);
     let more = if last < lines { " ▼" } else { "" };
     let position = format!(" {first}-{last}/{lines}行{more} ");
-    let keys = format!("{position}Ctrl+D/U PgDn/PgUp: スクロール ");
+    let wheel = if wheel { "・ホイール" } else { "" };
+    let keys = format!("{position}Ctrl+D/U PgDn/PgUp{wheel}: スクロール ");
     if unicode_width::UnicodeWidthStr::width(keys.as_str()) + 2 <= usize::from(room) {
         keys
     } else {
         position
     }
+}
+
+/// The steps the steps popup lists around the selected `row`: the index of
+/// the first one and a line for each.
+fn step_lines(steps: &[planning::Step], row: usize) -> (usize, Vec<String>) {
+    let from = row.saturating_sub(6).min(steps.len().saturating_sub(1));
+    let lines = steps
+        .iter()
+        .enumerate()
+        .skip(from)
+        .take(9)
+        .map(|(i, s)| {
+            let mark = if i == row { ">" } else { " " };
+            format!("{mark} [{}] #{} {}", s.state, s.id, s.title)
+        })
+        .collect();
+    (from, lines)
+}
+
+/// The done items the closed popup lists around the selected `row`: the
+/// index of the first one and a line for each.
+fn closed_lines(items: &[Item], row: usize) -> (usize, Vec<String>) {
+    let from = row.saturating_sub(5);
+    let lines = items
+        .iter()
+        .enumerate()
+        .skip(from)
+        .take(8)
+        .map(|(i, x)| {
+            let mark = if i == row { ">" } else { " " };
+            let state = if x.archived { "archived" } else { "done" };
+            format!("{mark} #{} [{state}] {}", x.id, x.title)
+        })
+        .collect();
+    (from, lines)
+}
+
+/// Which of `lines`, shown wrapped from the top of a popup's inner `width`,
+/// row `dy` falls on.
+fn wrapped_line(lines: &[String], width: u16, dy: u16) -> Option<usize> {
+    let mut top = 0;
+    for (i, line) in lines.iter().enumerate() {
+        top += Paragraph::new(line.as_str())
+            .wrap(Wrap { trim: false })
+            .line_count(width.max(1));
+        if usize::from(dy) < top {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The key of the "N label" choice under column `x` of a line of choices
+/// separated by two spaces, such as "1 Inbox  2 次の行動".
+fn choice_at(line: &str, x: u16) -> Option<char> {
+    let mut start = 0;
+    for choice in line.split("  ") {
+        let end = start + unicode_width::UnicodeWidthStr::width(choice);
+        if (start..end).contains(&usize::from(x)) {
+            return choice.chars().next().filter(char::is_ascii_digit);
+        }
+        start = end + 2;
+    }
+    None
+}
+
+/// The lines of the move popup; the choices are "N label" pairs.
+fn move_lines(item: &Item) -> Vec<String> {
+    vec![
+        format!("#{}: {}", item.id, item.title),
+        "1 Inbox  2 次の行動  3 プロジェクト".into(),
+        "4 連絡待ち  5 いつか  6 資料".into(),
+        "9: カレンダーに入れる（次の行動）".into(),
+        "Esc: cancel".into(),
+    ]
 }
 
 fn editor_hint(action: &str, multiline: bool) -> String {
@@ -2097,7 +2589,8 @@ fn editor_hint(action: &str, multiline: bool) -> String {
 }
 
 /// A popup with fixed `head` and `foot` lines around an editable draft, with
-/// the terminal cursor at the draft's cursor.
+/// the terminal cursor at the draft's cursor. Returns the popup and the
+/// draft's field.
 fn editor_popup(
     f: &mut Frame,
     area: Rect,
@@ -2106,7 +2599,7 @@ fn editor_popup(
     draft: &Draft,
     foot: &str,
     height: u16,
-) {
+) -> (Rect, Rect) {
     let rect = popup_rect(area, height);
     let block = Block::bordered().title(title);
     let inner = block.inner(rect);
@@ -2125,6 +2618,7 @@ fn editor_popup(
         rect,
     );
     f.set_cursor_position((inner.x + x, inner.y + top + y));
+    (rect, Rect::new(inner.x, inner.y + top, inner.width, rows))
 }
 
 fn sidebar_collapsed(index: usize, selected: usize) -> bool {
@@ -2182,7 +2676,8 @@ fn clear_popup(f: &mut Frame, rect: Rect) {
     }
 }
 
-fn popup(f: &mut Frame, area: Rect, title: &str, body: String, height: u16) {
+/// Draws a popup and returns where it is.
+fn popup(f: &mut Frame, area: Rect, title: &str, body: String, height: u16) -> Rect {
     let rect = popup_rect(area, height);
     clear_popup(f, rect);
     f.render_widget(
@@ -2191,6 +2686,7 @@ fn popup(f: &mut Frame, area: Rect, title: &str, body: String, height: u16) {
             .wrap(Wrap { trim: false }),
         rect,
     );
+    rect
 }
 
 fn confirm_update(version: &semver::Version) -> io::Result<bool> {
@@ -2368,6 +2864,38 @@ pub(crate) struct TuiExtras {
     pub review: Option<review_agent::Settings>,
 }
 
+/// Asks the terminal for clicks and the wheel only (mode 1000, SGR
+/// coordinates 1006). Without drag and motion reporting the terminal sends
+/// far fewer events, and Shift+drag still selects text in most terminals.
+#[cfg(not(windows))]
+struct MouseReporting(bool);
+
+#[cfg(not(windows))]
+impl crossterm::Command for MouseReporting {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str(if self.0 {
+            "\x1b[?1000h\x1b[?1006h"
+        } else {
+            "\x1b[?1006l\x1b[?1000l"
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn set_mouse(on: bool) -> io::Result<()> {
+    execute!(io::stdout(), MouseReporting(on))
+}
+
+/// The Windows console takes mouse input through its API, not escapes.
+#[cfg(windows)]
+fn set_mouse(on: bool) -> io::Result<()> {
+    if on {
+        execute!(io::stdout(), crossterm::event::EnableMouseCapture)
+    } else {
+        execute!(io::stdout(), crossterm::event::DisableMouseCapture)
+    }
+}
+
 fn tui(
     store: Box<dyn Store>,
     demo: bool,
@@ -2382,8 +2910,21 @@ fn tui(
     desk.review_settings = extras.review;
     let mut terminal = ratatui::try_init()?;
     let bracketed = execute!(io::stdout(), EnableBracketedPaste).is_ok();
+    // Leave the shell without mouse reporting even after a panic.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = set_mouse(false);
+        hook(info);
+    }));
+    let mut mouse = false;
     let result = (|| {
         loop {
+            if desk.mouse != mouse {
+                mouse = desk.mouse;
+                if set_mouse(mouse).is_err() {
+                    desk.status = "この端末ではマウスを使えません".into();
+                }
+            }
             desk.tick(Instant::now());
             terminal.draw(|f| desk.draw(f))?;
             if terminal
@@ -2406,6 +2947,15 @@ fn tui(
                 desk.paste(&text);
                 continue;
             }
+            if let Event::Mouse(event) = input {
+                if terminal
+                    .size()
+                    .is_ok_and(|s| s.width >= MIN_WIDTH && s.height >= MIN_HEIGHT)
+                {
+                    desk.mouse(event);
+                }
+                continue;
+            }
             if let Event::Key(key) = input {
                 let large_enough = terminal
                     .size()
@@ -2426,11 +2976,17 @@ fn tui(
                     if bracketed {
                         let _ = execute!(io::stdout(), DisableBracketedPaste);
                     }
+                    if mouse {
+                        let _ = set_mouse(false);
+                    }
                     ratatui::try_restore()?;
                     let new = local_files::edit_body(&item.body);
                     terminal = ratatui::try_init()?;
                     if bracketed {
                         let _ = execute!(io::stdout(), EnableBracketedPaste);
+                    }
+                    if mouse {
+                        let _ = set_mouse(true);
                     }
                     match new {
                         Ok(body) => {
@@ -2453,6 +3009,9 @@ fn tui(
             }
         }
     })();
+    if mouse {
+        let _ = set_mouse(false);
+    }
     if bracketed {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
     }
@@ -3587,7 +4146,7 @@ mod tests {
         let screen = view_text(&mut desk, 120, 30);
         let footer = screen
             .iter()
-            .find(|line| line.contains("Ctrl+D/U PgDn/PgUp: スクロール"))
+            .find(|line| line.contains("Ctrl+D/U PgDn/PgUp・ホイール: スクロール"))
             .unwrap_or_else(|| panic!("{}", screen.join("\n")));
         assert!(footer.contains(" 1-"), "{footer}");
         assert!(footer.contains('▼'), "{footer}");
@@ -3625,9 +4184,235 @@ mod tests {
     #[test]
     fn details_position_drops_the_keys_when_narrow() {
         assert_eq!(
-            detail_position(0, 10, 25, 80),
+            detail_position(0, 10, 25, 80, false),
             " 1-10/25行 ▼ Ctrl+D/U PgDn/PgUp: スクロール "
         );
-        assert_eq!(detail_position(15, 10, 25, 20), " 16-25/25行 ");
+        assert_eq!(
+            detail_position(0, 10, 25, 80, true),
+            " 1-10/25行 ▼ Ctrl+D/U PgDn/PgUp・ホイール: スクロール "
+        );
+        assert_eq!(detail_position(15, 10, 25, 20, true), " 16-25/25行 ");
+    }
+
+    fn mouse_at(desk: &mut Desk, kind: MouseEventKind, (x, y): (u16, u16)) {
+        desk.mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn click(desk: &mut Desk, at: (u16, u16)) {
+        mouse_at(desk, MouseEventKind::Down(MouseButton::Left), at);
+    }
+
+    /// Where `needle` starts on a screen from `view`, one symbol per cell.
+    fn locate(screen: &[String], needle: &str) -> (u16, u16) {
+        screen
+            .iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let i = line.find(needle)?;
+                Some((line[..i].chars().count() as u16, y as u16))
+            })
+            .unwrap_or_else(|| panic!("{needle} not on\n{}", screen.join("\n")))
+    }
+
+    #[test]
+    fn a_click_picks_the_box_and_the_row_under_it() {
+        let mut desk = Desk::demo();
+        let add = |desk: &mut Desk, title: &str| {
+            desk.store.add_with_body(title, "", "user").unwrap();
+        };
+        add(&mut desk, "Synthetic first");
+        add(&mut desk, "Synthetic second");
+        desk.reload().unwrap();
+        desk.select(INBOX);
+        let screen = view(&mut desk, 120, 30);
+        let second = locate(&screen, "Synthetic second");
+        click(&mut desk, second);
+        assert_eq!(desk.picked().unwrap().title, "Synthetic second");
+
+        // Another box's border picks that box; a row of a box not picked
+        // picks both the box and the row.
+        let rect = desk.hits.boxes[WAITING];
+        click(&mut desk, (rect.x + 2, rect.y));
+        assert_eq!(desk.selected_box, WAITING);
+        let screen = view(&mut desk, 120, 30);
+        click(&mut desk, locate(&screen, "Synthetic first"));
+        assert_eq!(desk.selected_box, INBOX);
+        assert_eq!(desk.picked().unwrap().title, "Synthetic first");
+
+        // A popup on top takes the clicks: nothing behind it changes.
+        press(&mut desk, '?');
+        view(&mut desk, 120, 30);
+        click(&mut desk, (0, 1));
+        assert_eq!(desk.mode, Mode::Help);
+        assert_eq!(desk.selected_box, INBOX);
+    }
+
+    #[test]
+    fn a_click_on_the_reply_field_opens_it_and_a_draft_keeps_it_open() {
+        let mut desk = Desk::demo();
+        view(&mut desk, 120, 30);
+        let compose = desk.hits.compose;
+        click(&mut desk, (compose.x + 3, compose.y + 2));
+        assert!(matches!(desk.mode, Mode::Compose(..)));
+        for c in "abc".chars() {
+            press(&mut desk, c);
+        }
+        view(&mut desk, 120, 30);
+        // The cursor goes where the field is clicked.
+        click(&mut desk, (compose.x + 2, compose.y + 1));
+        let Mode::Compose(_, draft) = &desk.mode else {
+            panic!("{:?}", desk.mode)
+        };
+        assert_eq!(draft.cursor(), 1);
+        // A click elsewhere does not throw the draft away.
+        let rect = desk.hits.boxes[WAITING];
+        click(&mut desk, (rect.x + 2, rect.y));
+        assert!(matches!(desk.mode, Mode::Compose(..)));
+        assert!(desk.status.contains("書きかけ"), "{}", desk.status);
+        desk.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        for _ in 0..3 {
+            desk.key(KeyEvent::from(KeyCode::Backspace));
+        }
+        view(&mut desk, 120, 30);
+        click(&mut desk, (rect.x + 2, rect.y));
+        assert_eq!(desk.mode, Mode::Desk);
+        assert_eq!(desk.selected_box, WAITING);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_details_and_its_position_follows() {
+        let mut desk = Desk::demo();
+        let item = desk.picked().cloned().unwrap();
+        let body = (1..=60)
+            .map(|i| format!("行 {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        desk.store
+            .edit_body(item.id, item.revision, &body, "user")
+            .unwrap();
+        desk.reload().unwrap();
+        view(&mut desk, 120, 30);
+        let detail = desk.hits.detail;
+        let inside = (detail.x + 5, detail.y + 5);
+        mouse_at(&mut desk, MouseEventKind::ScrollDown, inside);
+        mouse_at(&mut desk, MouseEventKind::ScrollDown, inside);
+        assert_eq!(desk.detail_scroll, 2 * WHEEL_ROWS);
+        let screen = view_text(&mut desk, 120, 30);
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains(&format!(" {}-", 2 * WHEEL_ROWS + 1))),
+            "{}",
+            screen.join("\n")
+        );
+        for _ in 0..100 {
+            mouse_at(&mut desk, MouseEventKind::ScrollDown, inside);
+        }
+        assert_eq!(desk.detail_scroll, desk.detail_max);
+        for _ in 0..100 {
+            mouse_at(&mut desk, MouseEventKind::ScrollUp, inside);
+        }
+        assert_eq!(desk.detail_scroll, 0);
+
+        // Over a list the wheel moves its selection instead.
+        let row = desk.selected_row;
+        let list = desk.hits.boxes[desk.selected_box];
+        mouse_at(
+            &mut desk,
+            MouseEventKind::ScrollDown,
+            (list.x + 2, list.y + 1),
+        );
+        assert_eq!(desk.selected_row, row + 1);
+        assert_eq!(desk.detail_scroll, 0);
+
+        // M turns the mouse off for the terminal; the hint drops the wheel.
+        press(&mut desk, 'M');
+        assert!(!desk.mouse);
+        assert!(desk.status.contains("オフ"), "{}", desk.status);
+        press(&mut desk, 'M');
+        assert!(desk.mouse);
+    }
+
+    #[test]
+    fn clicks_in_popups_pick_their_rows_and_choices() {
+        let mut desk = Desk::demo();
+        let item = desk
+            .store
+            .add_with_body("Synthetic move", "", "user")
+            .unwrap();
+        desk.reload().unwrap();
+        desk.select(INBOX);
+        desk.selected_row = desk.entries[INBOX]
+            .iter()
+            .position(|x| x.id == item.id)
+            .unwrap();
+        press(&mut desk, 'f');
+        let screen = view(&mut desk, 120, 30);
+        click(&mut desk, locate(&screen, "4 連"));
+        assert_eq!(desk.mode, Mode::Desk);
+        assert_eq!(desk.store.show(item.id).unwrap().box_id, "waiting");
+
+        for title in ["Synthetic done 1", "Synthetic done 2"] {
+            let done = desk.store.add_with_body(title, "", "user").unwrap();
+            desk.store.done(done.id, done.revision, "user").unwrap();
+        }
+        desk.reload().unwrap();
+        press(&mut desk, '0');
+        let screen = view(&mut desk, 120, 30);
+        click(&mut desk, locate(&screen, "Synthetic done 1"));
+        let Mode::Closed(items, row) = &desk.mode else {
+            panic!("{:?}", desk.mode)
+        };
+        assert_eq!(items[*row].title, "Synthetic done 1");
+        let popup = desk.hits.popup.unwrap();
+        mouse_at(
+            &mut desk,
+            MouseEventKind::ScrollUp,
+            (popup.x + 1, popup.y + 1),
+        );
+        let Mode::Closed(items, row) = &desk.mode else {
+            panic!("{:?}", desk.mode)
+        };
+        assert_eq!(items[*row].title, "Synthetic done 2");
+    }
+
+    #[test]
+    fn a_click_on_a_question_row_opens_that_question() {
+        let mut store = Sqlite::demo().unwrap();
+        let body = vec!["長い本文"; 60].join("\n");
+        for title in ["First ask", "Second ask"] {
+            let q = serde_json::json!({"kind": "worker", "title": title, "body": body,
+                "choices": [{"id": 1, "label": "A", "recommended": true}]});
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap();
+        }
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.questions = desk.store.questions(questions::now()).unwrap();
+        let screen = view(&mut desk, 140, 40);
+        click(&mut desk, locate(&screen, "Second ask"));
+        let Mode::Question(id) = desk.mode else {
+            panic!("{:?}", desk.mode)
+        };
+        assert_eq!(
+            desk.questions.iter().find(|q| q.id == id).unwrap().title,
+            "Second ask"
+        );
+        // The wheel scrolls the question on top, and only over it.
+        view(&mut desk, 140, 40);
+        let popup = desk.hits.popup.unwrap();
+        mouse_at(&mut desk, MouseEventKind::ScrollDown, (0, 0));
+        assert_eq!(desk.question_scroll, 0);
+        mouse_at(
+            &mut desk,
+            MouseEventKind::ScrollDown,
+            (popup.x + 1, popup.y + 1),
+        );
+        assert_eq!(desk.question_scroll, WHEEL_ROWS);
     }
 }

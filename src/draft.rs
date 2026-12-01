@@ -200,53 +200,96 @@ impl Draft {
         self.cursor = cursor;
     }
 
-    /// Lays the draft out in `rows` rows of `width` columns, wrapping long
-    /// lines, and scrolls so the cursor is visible. Returns the rows and the
-    /// cursor's (column, row) inside them.
-    pub fn view(&self, width: u16, rows: u16) -> (Vec<Line<'static>>, (u16, u16)) {
-        let width = usize::from(width.max(1));
-        let mut lines: Vec<String> = vec![String::new()];
-        let mut used = 0;
-        let mut at = (0, 0);
+    /// Where the cursor shows for each place it can stand, in text order:
+    /// (byte offset, column, row) when the draft is laid out `width` columns
+    /// wide. The last spot is the end of the text.
+    fn spots(&self, width: usize) -> Vec<(usize, usize, usize)> {
+        let mut spots = Vec::new();
+        let (mut used, mut row) = (0, 0);
         for (i, c) in self.text.char_indices() {
-            if i == self.cursor {
-                at = (used, lines.len() - 1);
-            }
             if c == '\n' {
-                lines.push(String::new());
+                spots.push((i, used, row));
+                row += 1;
                 used = 0;
                 continue;
             }
             let w = char_width(c);
             if used + w > width {
-                lines.push(String::new());
+                row += 1;
                 used = 0;
-                if i == self.cursor {
-                    at = (0, lines.len() - 1);
-                }
             }
-            lines
-                .last_mut()
-                .unwrap()
-                .push(if c == '\t' { ' ' } else { c });
+            spots.push((i, used, row));
             used += w;
         }
-        if self.cursor == self.text.len() {
-            if used >= width {
-                lines.push(String::new());
-                used = 0;
-            }
-            at = (used, lines.len() - 1);
+        if used >= width {
+            row += 1;
+            used = 0;
         }
-        let rows = usize::from(rows.max(1));
-        let top = (at.1 + 1).saturating_sub(rows);
+        spots.push((self.text.len(), used, row));
+        spots
+    }
+
+    /// The first row shown in `rows` rows, so the cursor is visible.
+    fn top(&self, spots: &[(usize, usize, usize)], rows: u16) -> usize {
+        let row = spots
+            .iter()
+            .find(|spot| spot.0 == self.cursor)
+            .map_or(0, |spot| spot.2);
+        (row + 1).saturating_sub(usize::from(rows.max(1)))
+    }
+
+    /// Lays the draft out in `rows` rows of `width` columns, wrapping long
+    /// lines, and scrolls so the cursor is visible. Returns the rows and the
+    /// cursor's (column, row) inside them.
+    pub fn view(&self, width: u16, rows: u16) -> (Vec<Line<'static>>, (u16, u16)) {
+        let width = usize::from(width.max(1));
+        let spots = self.spots(width);
+        let mut lines: Vec<String> = vec![String::new()];
+        for (&(i, _, row), &(_, _, next)) in spots.iter().zip(&spots[1..]) {
+            let c = self.text[i..]
+                .chars()
+                .next()
+                .expect("a spot before the end");
+            if lines.len() <= row {
+                lines.push(String::new());
+            }
+            if c != '\n' {
+                lines[row].push(if c == '\t' { ' ' } else { c });
+            }
+            if next > row && lines.len() <= next {
+                lines.push(String::new());
+            }
+        }
+        let &(_, column, row) = spots
+            .iter()
+            .find(|spot| spot.0 == self.cursor)
+            .expect("the cursor stands on a spot");
+        if lines.len() <= row {
+            lines.push(String::new());
+        }
+        let top = self.top(&spots, rows);
         let shown = lines
             .into_iter()
             .skip(top)
-            .take(rows)
+            .take(usize::from(rows.max(1)))
             .map(Line::from)
             .collect();
-        (shown, (at.0 as u16, (at.1 - top) as u16))
+        (shown, (column as u16, (row - top) as u16))
+    }
+
+    /// Moves the cursor to where (`column`, `row`) of the view of `width` by
+    /// `rows` is: before the character there, or to the end of that row when
+    /// the place is past it. A row below the text goes to the end.
+    pub fn click(&mut self, width: u16, rows: u16, column: u16, row: u16) {
+        let spots = self.spots(usize::from(width.max(1)));
+        let row = self.top(&spots, rows) + usize::from(row);
+        let column = usize::from(column);
+        let on_row = spots.iter().filter(|spot| spot.2 == row);
+        self.cursor = match on_row.take_while(|spot| spot.1 <= column).last() {
+            Some(spot) => spot.0,
+            None if spots.last().is_some_and(|spot| row > spot.2) => self.text.len(),
+            None => return,
+        };
     }
 }
 
@@ -386,5 +429,28 @@ mod tests {
         let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         assert_eq!(text, ["3", "4"]);
         assert_eq!(at, (1, 1));
+    }
+
+    #[test]
+    fn a_click_puts_the_cursor_where_it_lands_in_the_view() {
+        let mut d = Draft::from("ab\nあいうえ\nc");
+        // Rows: "ab", "あい", "うえ", "c" at width 4; all shown in 4 rows.
+        d.click(4, 4, 1, 0);
+        assert_eq!(d.cursor(), 1);
+        // The right half of a wide character still goes before it.
+        d.click(4, 4, 3, 1);
+        assert_eq!(d.cursor(), "ab\nあ".len());
+        // Past the end of a row: the end of that row.
+        d.click(4, 4, 3, 0);
+        assert_eq!(d.cursor(), 2);
+        // Below the text: the end.
+        d.click(4, 4, 0, 3);
+        assert_eq!(d.cursor(), "ab\nあいうえ\n".len());
+        d.click(4, 4, 3, 3);
+        assert_eq!(d.cursor(), d.as_str().len());
+        // A scrolled view counts from its top row.
+        let mut d = Draft::from("1\n2\n3\n4");
+        d.click(10, 2, 0, 0);
+        assert_eq!(d.cursor(), "1\n2\n".len());
     }
 }
