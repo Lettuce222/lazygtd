@@ -227,6 +227,9 @@ struct Desk {
     agent_list: Option<Result<Vec<agent_pane::Session>, String>>,
     agent_rx: Option<mpsc::Receiver<Result<Vec<agent_pane::Session>, String>>>,
     agent_polled: Option<Instant>,
+    /// An item the Agents pane holds, picked from the pane: it stays under
+    /// Waiting For while it is the selection, so Details can show it.
+    pinned: Option<i64>,
     mode: Mode,
 }
 
@@ -279,6 +282,7 @@ impl Desk {
             agent_list: None,
             agent_rx: None,
             agent_polled: None,
+            pinned: None,
             mode: Mode::Desk,
         };
         desk.reload()?;
@@ -360,6 +364,10 @@ impl Desk {
             .into_iter()
             .filter(|item| !item.done)
             .collect();
+        let sessions = match &self.agent_list {
+            Some(Ok(list)) => Some(list.as_slice()),
+            _ => None,
+        };
         for item in self.open.clone() {
             let box_id = display_box(&item.box_id);
             let matches = waiting_approval == Some(item.id)
@@ -382,7 +390,13 @@ impl Desk {
             } else {
                 box_id
             };
-            if shown != self.selected_box || matches {
+            // What an agent holds shows in the Agents pane, not under
+            // Waiting For, unless it was picked from the pane.
+            let pinned = self.pinned == Some(item.id);
+            if shown == WAITING && !pinned && agent_pane::holds(&item, sessions) {
+                continue;
+            }
+            if shown != self.selected_box || matches || pinned {
                 entries[shown].push(item);
             }
         }
@@ -562,7 +576,7 @@ impl Desk {
                 && at.y + 1 < pane.bottom()
                 && let Some(Some(id)) = self.hits.agent_rows.get(usize::from(at.y - pane.y - 1))
             {
-                self.focus_item(*id);
+                self.focus_held(*id);
             }
             return;
         }
@@ -1418,6 +1432,11 @@ impl Desk {
 
     fn tick(&mut self, now: Instant) {
         self.spin = self.spin.wrapping_add(1);
+        // A pinned item leaves Waiting For once the selection moves off it.
+        if self.pinned.is_some() && self.picked().map(|item| item.id) != self.pinned {
+            self.pinned = None;
+            let _ = self.reload();
+        }
         if self.live_review.as_ref().is_some_and(|n| now >= n.deadline) {
             self.live_review = None;
             let _ = self.reload();
@@ -1591,7 +1610,11 @@ impl Desk {
             match rx.try_recv() {
                 Ok(list) => {
                     self.agent_rx = None;
-                    self.agent_list = Some(list);
+                    // Which workers run decides what leaves Waiting For.
+                    if self.agent_list.as_ref() != Some(&list) {
+                        self.agent_list = Some(list);
+                        let _ = self.reload();
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.agent_rx = None;
@@ -1619,6 +1642,18 @@ impl Desk {
     }
 
     /// Select an item where it is listed, as a click on its row would.
+    /// Select an item picked from the Agents pane. One the pane holds is
+    /// not under Waiting For, so it is pinned there while it is selected.
+    fn focus_held(&mut self, id: i64) {
+        if !self.entries.iter().flatten().any(|item| item.id == id) {
+            self.pinned = Some(id);
+            if let Err(e) = self.reload() {
+                self.status = e.to_string();
+            }
+        }
+        self.focus_item(id);
+    }
+
     fn focus_item(&mut self, id: i64) {
         let found = std::iter::once(self.selected_box)
             .chain(0..BOXES.len())
@@ -3432,7 +3467,7 @@ mod tests {
         // Writing to the agent passes it the turn: the item leaves Next Actions.
         assert!(desk.store.show(id).unwrap().agent_turn);
         assert!(!desk.entries[NEXT].iter().any(|row| row.id == id));
-        assert!(desk.entries[WAITING].iter().any(|row| row.id == id));
+        assert!(!desk.entries[WAITING].iter().any(|row| row.id == id));
         desk.tick(Instant::now() + Duration::from_secs(2));
         let row = desk.entries[NEXT]
             .iter()
@@ -4206,12 +4241,12 @@ mod tests {
             desk.status
         );
         assert!(!desk.entries[NEXT].iter().any(|i| i.id == item.id));
-        assert!(desk.entries[WAITING].iter().any(|i| i.id == item.id));
-        desk.select(WAITING);
-        desk.selected_row = desk.entries[WAITING]
-            .iter()
-            .position(|i| i.id == item.id)
-            .unwrap();
+        // The worker holds it now: the Agents pane shows it, Waiting For
+        // does not, and picking it from the pane opens it there.
+        assert!(!desk.entries[WAITING].iter().any(|i| i.id == item.id));
+        desk.focus_held(item.id);
+        assert_eq!(desk.selected_box, WAITING);
+        assert_eq!(desk.picked().unwrap().id, item.id);
         let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
         assert!(screen.contains("▌自分（未送信）"), "{screen}");
         assert!(screen.contains("▌Bにする"), "{screen}");
@@ -4790,6 +4825,79 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_leaves_out_what_the_agents_pane_holds() {
+        let mut store = Sqlite::demo().unwrap();
+        let person = store
+            .create(&store::NewItem {
+                title: "Synthetic reply from a person",
+                box_id: Some("waiting"),
+                meta: vec![(planning::PlanField::Who, "synthetic-person".into())],
+                actor: "user",
+                ..Default::default()
+            })
+            .unwrap();
+        let bound = store
+            .create(&store::NewItem {
+                title: "Synthetic worker item",
+                box_id: Some("waiting"),
+                assignee: Some("agent"),
+                actor: "user",
+                ..Default::default()
+            })
+            .unwrap();
+        let bound = store
+            .instruct(bound.id, bound.revision, "worker: impl-synthetic", "user")
+            .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        let waiting = |desk: &Desk| -> Vec<i64> {
+            desk.entries[WAITING].iter().map(|item| item.id).collect()
+        };
+        // Each open item shows in the pane or under Waiting For, not both.
+        let split = |desk: &Desk| {
+            let sessions = match &desk.agent_list {
+                Some(Ok(list)) => Some(list.as_slice()),
+                _ => None,
+            };
+            for item in &desk.open {
+                if agent_pane::holds(item, sessions) {
+                    assert!(!waiting(desk).contains(&item.id), "#{}", item.id);
+                }
+            }
+        };
+        split(&desk);
+        // A worker that is not running holds nothing yet.
+        assert!(waiting(&desk).contains(&person.id));
+        assert!(waiting(&desk).contains(&bound.id));
+
+        let running = |running: bool| {
+            Some(Ok(vec![agent_pane::Session {
+                name: "impl-synthetic".into(),
+                running,
+                ..Default::default()
+            }]))
+        };
+        desk.agent_list = running(true);
+        desk.reload().unwrap();
+        split(&desk);
+        assert!(waiting(&desk).contains(&person.id));
+        assert!(!waiting(&desk).contains(&bound.id));
+        let rows = agent_pane::rows(
+            &desk.open,
+            Some(&[agent_pane::Session {
+                name: "impl-synthetic".into(),
+                running: true,
+                ..Default::default()
+            }]),
+        );
+        assert!(rows.iter().any(|r| r.item == Some(bound.id)));
+
+        desk.agent_list = running(false);
+        desk.reload().unwrap();
+        split(&desk);
+        assert!(waiting(&desk).contains(&bound.id));
+    }
+
+    #[test]
     fn a_reply_leaves_next_actions_and_its_worker_shows_in_the_agents_pane() {
         let mut store = Sqlite::demo().unwrap();
         let item = store.add_with_body("Synthetic ask", "", "user").unwrap();
@@ -4821,9 +4929,10 @@ mod tests {
             press(&mut desk, ch);
         }
         desk.key(KeyEvent::from(KeyCode::Enter));
-        // Answered: gone from Next Actions, waiting on the worker at once.
+        // Answered: gone from Next Actions, and held by the worker in the
+        // Agents pane, not under Waiting For.
         assert!(!desk.entries[NEXT].iter().any(|it| it.id == item.id));
-        assert!(desk.entries[WAITING].iter().any(|it| it.id == item.id));
+        assert!(!desk.entries[WAITING].iter().any(|it| it.id == item.id));
         let text = pane(&mut desk);
         assert!(
             text.contains(&format!("◌ impl-synthetic #{}", item.id))
@@ -4884,6 +4993,12 @@ mod tests {
         click(&mut desk, locate(&screen, "impl-synthetic"));
         assert_eq!(desk.selected_box, WAITING);
         assert_eq!(desk.picked().unwrap().id, item.id);
+        // It stays there while selected, and leaves once the selection moves.
+        desk.tick(Instant::now());
+        assert_eq!(desk.picked().unwrap().id, item.id);
+        desk.select(INBOX);
+        desk.tick(Instant::now());
+        assert!(!desk.entries[WAITING].iter().any(|it| it.id == item.id));
 
         // A failed list keeps the store's rows and says so.
         desk.agent_watch = Some(agent_pane::Watch::for_test());
