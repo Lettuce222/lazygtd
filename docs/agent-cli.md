@@ -34,6 +34,7 @@ lazygtd add "レビューの返事を待つ" \
   `who`・`follow_up`・`then`・`watch` は `--box waiting` のときだけ、`outcome`・`short` は `--box projects` のときだけ受け付ける。
 - `since` は箱に入った日（YYYY-MM-DD）。`inbox` 以外に作るときに省くと今日になる。
   連絡待ちを始めた日など、今日でない日を残すときに渡す。`move` で箱を変えると、その日に書き換わる。
+- 連絡待ちの一覧の行は、題の前に `since` と `who` の 1 行目を出す（`11/24〜 who · 題名`）。題には待っている中身を書き、誰を待つかは `who` に書く。
 - `source` は項目の出どころ（チャットのスレッド、PR、ほかの仕組みでの id など）。URL か短い文で、どの箱でも使える。
 
 ## 本文の渡し方
@@ -133,6 +134,8 @@ lazygtd handback-done 12 15
 
 - `handback ID REV (TEXT | - | --body-file PATH)` は、エージェントがユーザーに戻す行動を、返事とは別に
   planning の `your_turn` に書く。項目は「次の行動」に出て、詳細の先頭に「あなたの番」として出る。
+  一覧の行は、題の前に本文の空でない最初の行を出す（`lazygtd を開き直して一覧を確かめる · 題名`）。
+  1 行目は、ユーザーが次にすることを言い切る短い文にする。
   手番もユーザーに戻す（`agent_turn` を false にする）。
   実行が動いている項目にも書ける（ほかの planning の欄は書けない）。`--by` を省いたときの actor は `agent`。
 - 済んだら、TUI の `m` か `handback-done ID REV` で消す。event は kind `plan-meta`。

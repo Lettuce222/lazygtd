@@ -56,6 +56,8 @@ pub struct Session {
     pub busy: bool,
     /// The step in progress, and how many of how many steps are done.
     pub step: Option<String>,
+    /// The goal its task list names (the work it was given), if any.
+    pub goal: Option<String>,
     pub done: usize,
     pub total: usize,
 }
@@ -124,6 +126,7 @@ impl Watch {
                     && session.running
                     && let Some(progress) = crate::progress::read(home, id)
                 {
+                    session.goal = progress.goal.clone();
                     session.total = progress.steps.len();
                     session.done = progress
                         .steps

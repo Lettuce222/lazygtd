@@ -1930,7 +1930,7 @@ impl Desk {
                         } else {
                             ""
                         },
-                        format_task(item, &self.today)
+                        format_task(item, i, &self.today)
                     ))
                     .style(if selected && row == self.selected_row {
                         SELECTED
@@ -2569,7 +2569,7 @@ fn handling(item: &Item) -> Option<Handling> {
 
 /// One row of the Agents pane: the mark, who and the item, then what it
 /// does now (the step in progress, else the last move the store knows) and
-/// the item's title.
+/// the goal of its task list, else the item's title.
 fn agent_row(
     row: &agent_pane::Row,
     item: Option<&Item>,
@@ -2616,7 +2616,9 @@ fn agent_row(
     let mut doing = doing;
     if let Some(item) = item {
         head.push_str(&format!(" #{}", item.id));
-        doing.push_str(&format!(" · {}", item.title));
+        // What the worker was given to do, else the item it holds.
+        let goal = row.session.as_ref().and_then(|s| s.goal.as_deref());
+        doing.push_str(&format!(" · {}", goal.unwrap_or(&item.title)));
     }
     if row.more > 0 {
         head.push_str(&format!("（ほか {} 件）", row.more));
@@ -2737,7 +2739,12 @@ fn ago(at: &str, now: i64) -> Option<String> {
     })
 }
 
-fn format_task(item: &Item, today: &str) -> String {
+/// A list row: the review reasons, then what the box is about, then the
+/// title. The title stays the request; in front of it, Next Actions puts the
+/// user's next move (the first line of "あなたの番") and Waiting For puts
+/// since when and on whom the item waits, so the clipped end of a long row
+/// is the part the user already knows.
+fn format_task(item: &Item, shown: usize, today: &str) -> String {
     let mut reasons = planning::review_reasons(&item.planning, &item.box_id, today);
     if item.agent_review {
         reasons.push("確認");
@@ -2745,11 +2752,50 @@ fn format_task(item: &Item, today: &str) -> String {
     if item.planning.calendar_action {
         reasons.push("カレンダーに入れる");
     }
-    if reasons.is_empty() {
-        item.title.clone()
-    } else {
-        format!("{} · {}", reasons.join("/"), item.title)
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if !reasons.is_empty() {
+        parts.push(reasons.join("/"));
     }
+    match shown {
+        NEXT => parts.extend(first_line(item.planning.your_turn.as_deref())),
+        WAITING => {
+            let since = item
+                .planning
+                .since
+                .as_deref()
+                .and_then(|since| short_date(since, today))
+                .map(|since| format!("{since}〜"));
+            let who = first_line(item.planning.who.as_deref());
+            let lead = [since, who].into_iter().flatten().collect::<Vec<_>>();
+            if !lead.is_empty() {
+                parts.push(lead.join(" "));
+            }
+        }
+        _ => {}
+    }
+    parts.push(item.title.clone());
+    parts.join(" · ")
+}
+
+/// The first line of a text that is not blank, trimmed.
+fn first_line(text: Option<&str>) -> Option<String> {
+    text?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// `YYYY-MM-DD` as `M/D`, with the year only when it is not this year's.
+fn short_date(date: &str, today: &str) -> Option<String> {
+    let year = date.get(0..4).filter(|y| y.parse::<u32>().is_ok())?;
+    let num = |range: std::ops::Range<usize>| date.get(range)?.parse::<u32>().ok();
+    let (month, day) = (num(5..7)?, num(8..10)?);
+    Some(if today.get(0..4) == Some(year) {
+        format!("{month}/{day}")
+    } else {
+        format!("{year}/{month}/{day}")
+    })
 }
 
 /// The Details footer when the text runs past the box: the shown lines out of
@@ -4293,6 +4339,62 @@ mod tests {
     }
 
     #[test]
+    fn rows_lead_with_the_next_move_and_whom_an_item_waits_on() {
+        let mut store = Sqlite::demo().unwrap();
+        let today = store.today().unwrap();
+        let item = store
+            .add_with_body("Synthetic request", "", "user")
+            .unwrap();
+        let item = store
+            .move_to(item.id, item.revision, "waiting", "user")
+            .unwrap();
+        let item = store
+            .change_meta(
+                item.id,
+                item.revision,
+                PlanField::Who,
+                "Synthetic team",
+                "user",
+            )
+            .unwrap();
+        let item = store
+            .change_meta(
+                item.id,
+                item.revision,
+                PlanField::Since,
+                "2026-11-24",
+                "user",
+            )
+            .unwrap();
+        let this_year = format!("{}-12-01", &item.planning.since.as_deref().unwrap()[0..4]);
+        assert_eq!(
+            format_task(&item, WAITING, &this_year),
+            "11/24〜 Synthetic team · Synthetic request"
+        );
+        // Another year's date keeps its year; the title stays as typed.
+        assert_eq!(
+            format_task(&item, WAITING, "2027-01-05"),
+            "2026/11/24〜 Synthetic team · Synthetic request"
+        );
+        assert_eq!(format_task(&item, INBOX, &today), "Synthetic request");
+
+        // A handback can run to several lines; the row takes the first.
+        let mut item = item;
+        item.planning.your_turn =
+            Some("\nReopen lazygtd and check the rows\nDetails follow".into());
+        assert_eq!(
+            format_task(&item, NEXT, &today),
+            "Reopen lazygtd and check the rows · Synthetic request"
+        );
+        item.planning.due = Some("2000-01-01".into());
+        assert_eq!(
+            format_task(&item, NEXT, &today),
+            "締切 · Reopen lazygtd and check the rows · Synthetic request"
+        );
+        assert_eq!(short_date("someday", &today), None);
+    }
+
+    #[test]
     fn your_turn_shows_in_next_actions_and_done_items_open_read_only() {
         let mut store = Sqlite::demo().unwrap();
         let item = store
@@ -4330,8 +4432,8 @@ mod tests {
             .position(|i| i.id == item.id)
             .expect("your turn is in Next Actions");
         assert_eq!(
-            format_task(&desk.entries[NEXT][row], &desk.today),
-            "Synthetic handed back"
+            format_task(&desk.entries[NEXT][row], NEXT, &desk.today),
+            "Sign the synthetic form · Synthetic handed back"
         );
         desk.selected_row = row;
         let screen = view(&mut desk, 120, 40).concat().replace(' ', "");
@@ -5015,6 +5117,7 @@ mod tests {
                 step: Some("Synthetic step".into()),
                 done: 1,
                 total: 2,
+                ..Default::default()
             },
         ]));
         let text = pane(&mut desk);
@@ -5022,6 +5125,18 @@ mod tests {
             text.contains("  Synthetic step（1/2） · Synthetic ask"),
             "{text}"
         );
+        // The goal of the worker's task list says what it was given to do.
+        if let Some(Ok(list)) = desk.agent_list.as_mut() {
+            list[1].goal = Some("Synthetic goal".into());
+        }
+        let text = pane(&mut desk);
+        assert!(
+            text.contains("  Synthetic step（1/2） · Synthetic goal"),
+            "{text}"
+        );
+        if let Some(Ok(list)) = desk.agent_list.as_mut() {
+            list[1].goal = None;
+        }
         // Short of room, each agent takes one line, and the idle orchestrator goes last.
         let rows = view_text(&mut desk, 160, 30);
         let rect = desk.hits.agents;
