@@ -9,6 +9,7 @@ mod cli;
 mod db_file;
 mod dispatcher;
 mod draft;
+mod links;
 mod local_files;
 mod planning;
 mod pr_watch;
@@ -165,6 +166,8 @@ struct Hits {
     /// Per box: what each question row opens, and the first task row shown.
     lists: [(Vec<QuestionRow>, usize); BOXES.len()],
     detail: Rect,
+    /// What Details showed, to find the link under a click.
+    detail_text: DetailText,
     compose: Rect,
     /// The popup on top; a click outside it does nothing.
     popup: Option<Rect>,
@@ -173,6 +176,52 @@ struct Hits {
     /// The Agents pane, and the item each of its rows is about.
     agents: Rect,
     agent_rows: Vec<Option<i64>>,
+}
+
+/// The text Details shows: the item's summary, then its conversation.
+#[derive(Default)]
+struct DetailText {
+    title: String,
+    /// Per message: whether the user wrote it, who, and what.
+    turns: Vec<(bool, String, String)>,
+}
+
+impl DetailText {
+    fn paragraph(&self, width: u16, links: &mut render::Links) -> Paragraph<'static> {
+        let mut styles = render::markdown_links(&self.title, width, links);
+        if !self.turns.is_empty() {
+            let turns: Vec<_> = self
+                .turns
+                .iter()
+                .map(|(user, label, body)| render::Turn {
+                    user: *user,
+                    label,
+                    body,
+                })
+                .collect();
+            styles.push(Line::default());
+            styles.extend(render::conversation(&turns, width, links));
+        }
+        Paragraph::new(Text::from(styles))
+            .style(BASE)
+            .wrap(Wrap { trim: false })
+    }
+
+    /// The link drawn at `(x, y)` of a Details area `width` by `height`
+    /// scrolled by `scroll` rows. Details is drawn again with each link in
+    /// its own colour, wrapped the same way, and the cell's colour names it.
+    fn link_at(&self, width: u16, height: u16, scroll: u16, (x, y): (u16, u16)) -> Option<String> {
+        if x >= width || y >= height {
+            return None;
+        }
+        let mut links = render::Links::tagging();
+        let paragraph = self.paragraph(width, &mut links).scroll((scroll, 0));
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(paragraph, area, &mut buffer);
+        let fg = buffer.cell((x, y))?.fg;
+        links.target(fg).map(str::to_owned)
+    }
 }
 
 struct Desk {
@@ -209,6 +258,8 @@ struct Desk {
     progress_cache: std::cell::RefCell<Option<(i64, Instant, Option<String>)>>,
     can_confirm: bool,
     edit_request: Option<Item>,
+    /// A viewer for a clicked link, to run in this terminal.
+    run_request: Option<links::Command>,
     question_scroll: u16,
     question_end: u16,
     /// Lines Space, PageDown and Ctrl+D scroll a question by: what the popup
@@ -276,6 +327,7 @@ impl Desk {
             progress_cache: std::cell::RefCell::new(None),
             can_confirm: false,
             edit_request: None,
+            run_request: None,
             question_scroll: 0,
             question_end: u16::MAX,
             question_page: QUESTION_PAGE,
@@ -554,6 +606,12 @@ impl Desk {
             }
             return;
         }
+        if self.hits.popup.is_none()
+            && let Some(url) = self.link_at(at)
+        {
+            self.open_link(&url);
+            return;
+        }
         if let Some(popup) = self.hits.popup {
             if popup.contains(at) {
                 self.click_popup(popup, at);
@@ -612,6 +670,36 @@ impl Desk {
             self.selected_row = row;
             self.detail_scroll = 0;
         }
+    }
+
+    /// The link drawn under `at` in Details, as of the last frame.
+    fn link_at(&self, at: Position) -> Option<String> {
+        let inner = Block::bordered().inner(self.hits.detail);
+        if !inner.contains(at) {
+            return None;
+        }
+        self.hits.detail_text.link_at(
+            inner.width,
+            inner.height,
+            self.detail_scroll,
+            (at.x - inner.x, at.y - inner.y),
+        )
+    }
+
+    /// Opens a link clicked in Details: in the background when the OS or a
+    /// tmux popup shows it, or in this terminal after the TUI steps aside.
+    fn open_link(&mut self, url: &str) {
+        self.status = match links::plan(url) {
+            Ok(links::Plan::Foreground(command)) => {
+                self.run_request = Some(command);
+                format!("開きました: {url}")
+            }
+            Ok(plan) => match links::launch(plan) {
+                Ok(()) => format!("開きました: {url}"),
+                Err(e) => format!("開けません: {e}"),
+            },
+            Err(e) => format!("開けません: {e}"),
+        };
     }
 
     fn click_popup(&mut self, popup: Rect, at: Position) {
@@ -2085,24 +2173,15 @@ impl Desk {
         self.hits.detail = detail;
         self.hits.compose = compose;
         let inner = Block::bordered().inner(detail);
-        let mut styles = render::markdown(&title, inner.width);
-        if !messages.is_empty() {
-            let labels: Vec<_> = messages.iter().map(speaker).collect();
-            let turns: Vec<_> = messages
+        let text = DetailText {
+            title,
+            turns: messages
                 .iter()
-                .zip(&labels)
-                .map(|(m, label)| render::Turn {
-                    user: m.role != "agent",
-                    label,
-                    body: &m.body,
-                })
-                .collect();
-            styles.push(Line::default());
-            styles.extend(render::conversation(&turns, inner.width));
-        }
-        let paragraph = Paragraph::new(Text::from(styles))
-            .style(BASE)
-            .wrap(Wrap { trim: false });
+                .map(|m| (m.role != "agent", speaker(m), m.body.clone()))
+                .collect(),
+        };
+        let paragraph = text.paragraph(inner.width, &mut render::Links::default());
+        self.hits.detail_text = text;
         let lines = paragraph.line_count(inner.width.max(1));
         self.detail_page = (inner.height / 2).max(1);
         self.detail_max = lines
@@ -2215,7 +2294,7 @@ impl Desk {
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
             Mode::Help => {
-                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\n?: help   q: close this panel or quit".into(), 11));
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it\n?: help   q: close this panel or quit".into(), 12));
             }
             Mode::Add(draft) => {
                 let (rect, field) = editor_popup(
@@ -3209,6 +3288,31 @@ fn set_mouse(on: bool) -> io::Result<()> {
     }
 }
 
+/// Hands the terminal to `run` (an editor or a viewer) and takes it back.
+fn aside<T>(
+    terminal: &mut ratatui::DefaultTerminal,
+    bracketed: bool,
+    mouse: bool,
+    run: impl FnOnce() -> T,
+) -> io::Result<T> {
+    if bracketed {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+    }
+    if mouse {
+        let _ = set_mouse(false);
+    }
+    ratatui::try_restore()?;
+    let result = run();
+    *terminal = ratatui::try_init()?;
+    if bracketed {
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
+    }
+    if mouse {
+        let _ = set_mouse(true);
+    }
+    Ok(result)
+}
+
 fn tui(
     store: Box<dyn Store>,
     demo: bool,
@@ -3268,6 +3372,12 @@ fn tui(
                 {
                     desk.mouse(event);
                 }
+                if let Some(command) = desk.run_request.take() {
+                    let status = aside(&mut terminal, bracketed, mouse, || command.run())?;
+                    if let Err(e) = status {
+                        desk.status = format!("開けません: {e}");
+                    }
+                }
                 continue;
             }
             if let Event::Key(key) = input {
@@ -3287,21 +3397,9 @@ fn tui(
                     return Ok(());
                 }
                 if let Some(item) = desk.edit_request.take() {
-                    if bracketed {
-                        let _ = execute!(io::stdout(), DisableBracketedPaste);
-                    }
-                    if mouse {
-                        let _ = set_mouse(false);
-                    }
-                    ratatui::try_restore()?;
-                    let new = local_files::edit_body(&item.body);
-                    terminal = ratatui::try_init()?;
-                    if bracketed {
-                        let _ = execute!(io::stdout(), EnableBracketedPaste);
-                    }
-                    if mouse {
-                        let _ = set_mouse(true);
-                    }
+                    let new = aside(&mut terminal, bracketed, mouse, || {
+                        local_files::edit_body(&item.body)
+                    })?;
                     match new {
                         Ok(body) => {
                             let result =
@@ -4706,6 +4804,61 @@ mod tests {
         click(&mut desk, (0, 1));
         assert_eq!(desk.mode, Mode::Help);
         assert_eq!(desk.selected_box, INBOX);
+    }
+
+    #[test]
+    fn a_click_in_details_finds_the_link_under_it_even_when_wrapped() {
+        let mut desk = Desk::demo();
+        let long = format!("https://example.invalid/{}", "x".repeat(90));
+        let body = format!(
+            "[memo](file:///tmp/synthetic.md) and <https://example.invalid/a>\n\n{long}\n\nno link here"
+        );
+        desk.store
+            .add_with_body("Synthetic links", &body, "user")
+            .unwrap();
+        desk.reload().unwrap();
+        desk.select(INBOX);
+        let screen = view(&mut desk, 120, 30);
+        click(&mut desk, locate(&screen, "Synthetic links"));
+        let screen = view(&mut desk, 120, 30);
+        let at = |(x, y): (u16, u16)| Position::new(x, y);
+
+        // The label and the target of a Markdown link both name it.
+        let label = locate(&screen, "memo (file");
+        assert_eq!(
+            desk.link_at(at(label)).as_deref(),
+            Some("file:///tmp/synthetic.md")
+        );
+        let target = locate(&screen, "synthetic.md");
+        assert_eq!(
+            desk.link_at(at(target)).as_deref(),
+            Some("file:///tmp/synthetic.md")
+        );
+        let angle = locate(&screen, "example.invalid/a");
+        assert_eq!(
+            desk.link_at(at(angle)).as_deref(),
+            Some("https://example.invalid/a")
+        );
+        // A bare URL wraps in Details; its second row still opens all of it.
+        let (x, y) = locate(&screen, "https://example.invalid/xxx");
+        let second = screen[usize::from(y) + 1]
+            .chars()
+            .position(|c| c == 'x')
+            .unwrap();
+        assert_eq!(desk.link_at(at((second as u16, y + 1))), Some(long.clone()));
+        assert_eq!(desk.link_at(at((x, y))), Some(long));
+        // Plain text is no link, and the click still does what it did.
+        assert_eq!(desk.link_at(at(locate(&screen, "no link here"))), None);
+        assert_eq!(desk.link_at(at(locate(&screen, "and https"))), None);
+
+        // Scrolled, the rows under the click move with the text.
+        desk.detail_scroll = 1;
+        let screen = view(&mut desk, 120, 30);
+        let target = locate(&screen, "synthetic.md");
+        assert_eq!(
+            desk.link_at(at(target)).as_deref(),
+            Some("file:///tmp/synthetic.md")
+        );
     }
 
     #[test]
