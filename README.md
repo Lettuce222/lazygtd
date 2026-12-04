@@ -97,13 +97,21 @@ check; `lazygtd update` switches it back to the newest release.
   clicked, and picks rows or choices in the steps, done-items and move
   popups. The wheel scrolls Details (or the question on top) and moves the
   selection in a list. A click outside an open popup does nothing, and a
-  click elsewhere keeps an unsent reply open. The TUI asks only for clicks
-  and the wheel, not drags: hold Shift while dragging to select text in most
-  terminals (Ghostty, iTerm2 with its default settings, WezTerm, Alacritty;
-  Option in Terminal.app). Inside tmux with `mouse on`, a plain drag no longer
-  starts tmux's copy mode in lazygtd's pane, and Shift+drag selects with the
-  outer terminal instead (across panes). `M` turns the mouse off and on again
-  for the session, giving drags back to the terminal or tmux.
+  click elsewhere keeps an unsent reply open.
+  Copying from Details: a click on code (an inline `` `code` `` span, or any
+  row of a fenced or indented code block) copies all of that code exactly as
+  written, wrapped rows and all. A drag in Details selects only Details'
+  text: it stops at its border (past the left border, at the start of the
+  row; past the right one, at its end), scrolls when dragged above or below,
+  and copies on release, one line per row on screen, without trailing blanks
+  or the conversation's bars. The selection shows reversed until the next
+  click or key, and the status line says what was copied. Copies go to the OS
+  clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`) and, inside tmux, to a
+  tmux buffer (`load-buffer -w`); with neither, to the terminal as OSC 52.
+  Shift+drag still selects with the terminal (across the whole screen), and
+  inside tmux with `mouse on` a plain drag no longer starts tmux's copy mode
+  in lazygtd's pane. `M` turns the mouse off and on again for the session,
+  giving drags back to the terminal or tmux.
   While the TUI has the mouse, the terminal no longer opens links (Ghostty
   stops looking for them, so Cmd+click does nothing), so a click on a link in
   Details opens it here: on its label or its address, for Markdown links,

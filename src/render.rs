@@ -17,12 +17,21 @@ pub(crate) fn markdown(source: &str, inner_width: u16) -> Vec<Line<'static>> {
     markdown_links(source, inner_width, &mut Links::default())
 }
 
-/// How link targets are drawn. By default a link is accented like any URL.
-/// A tagging pass instead gives each link its own colour in the same layout,
-/// so a cell of that drawing tells which link was under a click.
+/// What a click on a cell of Details acts on: a link opens, code is copied.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Target {
+    Link(String),
+    /// The text of an inline code span or of a whole code block, as written.
+    Code(String),
+}
+
+/// How link targets and code are drawn. By default a link is accented like
+/// any URL and code is green. A tagging pass instead gives each link and each
+/// piece of code its own colour in the same layout, so a cell of that drawing
+/// tells what was under a click.
 #[derive(Default)]
 pub(crate) struct Links {
-    tagged: Option<Vec<String>>,
+    tagged: Option<Vec<Target>>,
 }
 
 impl Links {
@@ -32,26 +41,38 @@ impl Links {
         }
     }
 
-    /// The link a cell drawn by a tagging pass belongs to.
-    pub(crate) fn target(&self, fg: Color) -> Option<&str> {
+    /// What a cell drawn by a tagging pass belongs to.
+    pub(crate) fn target(&self, fg: Color) -> Option<&Target> {
         match (fg, &self.tagged) {
-            (Color::Indexed(i), Some(urls)) => urls.get(usize::from(i)).map(String::as_str),
+            (Color::Indexed(i), Some(targets)) => targets.get(usize::from(i)),
             _ => None,
         }
     }
 
+    /// The colour that tags `target`, while tagging. 256 targets fit in the
+    /// indexed palette; later ones are not clickable.
+    fn tag(&mut self, target: Target) -> Option<Color> {
+        let targets = self.tagged.as_mut()?;
+        let tag = u8::try_from(targets.len()).ok()?;
+        targets.push(target);
+        Some(Color::Indexed(tag))
+    }
+
     /// How a link to `url` draws its label and its target.
     fn styles(&mut self, url: &str, base: Style) -> (Style, Style) {
-        let Some(urls) = &mut self.tagged else {
-            return (base, base.patch(ACCENT));
-        };
-        // 256 links fit in the indexed palette; later ones are not clickable.
-        let Ok(tag) = u8::try_from(urls.len()) else {
-            return (base, base.patch(ACCENT));
-        };
-        urls.push(url.to_owned());
-        let style = base.fg(Color::Indexed(tag));
-        (style, style)
+        match self.tag(Target::Link(url.to_owned())) {
+            Some(tag) => (base.fg(tag), base.fg(tag)),
+            None => (base, base.patch(ACCENT)),
+        }
+    }
+
+    /// How code reading `text` is drawn on top of `base`.
+    fn code(&mut self, text: &str, base: Style) -> Style {
+        let style = base.patch(CODE);
+        match self.tag(Target::Code(text.to_owned())) {
+            Some(tag) => style.fg(tag),
+            None => style,
+        }
     }
 }
 
@@ -68,27 +89,27 @@ pub(crate) fn markdown_links(
     let lines: Vec<_> = source.split_terminator('\n').collect();
     let mut out = Vec::new();
     let mut index = 0;
-    let mut fence = None;
     while let Some(&line) = lines.get(index) {
-        if let Some((mark, count)) = fence {
-            if let Some((c, n, info)) = marker(line)
-                && c == mark
-                && n >= count
-                && info.trim().is_empty()
-            {
-                fence = None;
-            } else {
-                out.push(Line::styled(line.replace('\t', "    "), CODE));
-            }
-            index += 1;
-            continue;
-        }
         if let Some((mark, count, info)) = marker(line) {
-            fence = Some((mark, count));
             let info = info.trim();
             if !info.is_empty() {
                 out.push(Line::styled(info.to_owned(), MUTED));
             }
+            index += 1;
+            // The block runs to its closing fence, or to the end.
+            let start = index;
+            while let Some(&inside) = lines.get(index) {
+                if let Some((c, n, info)) = marker(inside)
+                    && c == mark
+                    && n >= count
+                    && info.trim().is_empty()
+                {
+                    break;
+                }
+                index += 1;
+            }
+            let block = &lines[start..index];
+            push_code(&mut out, block, links);
             index += 1;
             continue;
         }
@@ -126,12 +147,14 @@ pub(crate) fn markdown_links(
         {
             out.push(Line::from(styled_inline(trim, HEADING, links)));
             index += 1;
-        } else if line.starts_with("    ") || line.starts_with('\t') {
-            let text = line
-                .strip_prefix("    ")
-                .or_else(|| line.strip_prefix('\t'))
-                .unwrap_or(line);
-            out.push(Line::styled(text.replace('\t', "    "), CODE));
+        } else if let Some(first) = indented(line) {
+            // Consecutive indented lines are one block.
+            let mut block = vec![first];
+            while let Some(next) = lines.get(index + 1).and_then(|l| indented(l)) {
+                block.push(next);
+                index += 1;
+            }
+            push_code(&mut out, &block, links);
         } else if let Some((prefix, rest)) = list_item(line) {
             let mut spans = vec![Span::styled(prefix, ACCENT)];
             spans.extend(styled_inline(rest, Style::default(), links));
@@ -217,6 +240,22 @@ pub(crate) fn conversation(
     out
 }
 
+/// A code block, every line tagged with the whole block's text.
+fn push_code(out: &mut Vec<Line<'static>>, block: &[&str], links: &mut Links) {
+    let style = links.code(&block.join("\n"), Style::default());
+    out.extend(
+        block
+            .iter()
+            .map(|line| Line::styled(line.replace('\t', "    "), style)),
+    );
+}
+
+/// The code of a line of an indented code block.
+fn indented(line: &str) -> Option<&str> {
+    line.strip_prefix("    ")
+        .or_else(|| line.strip_prefix('\t'))
+}
+
 fn marker(line: &str) -> Option<(char, usize, &str)> {
     let s = line.trim_start_matches(' ');
     if line.len() - s.len() > 3 {
@@ -298,7 +337,9 @@ fn styled_inline(mut input: &str, base: Style, links: &mut Links) -> Vec<Span<'s
         if input.starts_with('`') {
             let n = input.bytes().take_while(|&b| b == b'`').count();
             if let Some(end) = closing_ticks(&input[n..], n) {
-                push(&mut spans, &input[n..n + end], base.patch(CODE));
+                let code = &input[n..n + end];
+                let style = links.code(code, base);
+                push(&mut spans, code, style);
                 input = &input[n + end + n..];
                 continue;
             }
@@ -728,7 +769,10 @@ mod tests {
         let tagged: Vec<_> = lines[0]
             .spans
             .iter()
-            .filter_map(|s| Some((links.target(s.style.fg?)?, s.content.as_ref())))
+            .filter_map(|s| match links.target(s.style.fg?)? {
+                Target::Link(url) => Some((url.as_str(), s.content.as_ref())),
+                Target::Code(_) => None,
+            })
             .collect();
         assert_eq!(
             tagged,
@@ -759,6 +803,36 @@ mod tests {
         assert_eq!(lines[4].style, CODE);
         assert_eq!(text(&lines[5]), "[not a link](file:///tmp/x)");
         assert_eq!(text(&lines[6]), "完了");
+    }
+
+    #[test]
+    fn tagging_names_inline_code_and_whole_code_blocks() {
+        let input = "run `cargo test --locked` now\n\n```sh\ngit fetch\n\tgit merge origin/main\n```\n\n    make\n    make install\nafter";
+        let mut links = Links::tagging();
+        let lines = markdown_links(input, 80, &mut links);
+        let code = |line: &Line<'_>| -> Vec<Target> {
+            line.spans
+                .iter()
+                .filter_map(|s| links.target(s.style.fg.or(line.style.fg)?).cloned())
+                .collect()
+        };
+        assert_eq!(
+            code(&lines[0]),
+            [Target::Code("cargo test --locked".into())]
+        );
+        assert_eq!(text(&lines[4]), "    git merge origin/main");
+        let block = Target::Code("git fetch\n\tgit merge origin/main".into());
+        assert_eq!(code(&lines[3]), std::slice::from_ref(&block));
+        assert_eq!(code(&lines[4]), [block]);
+        let indented = Target::Code("make\nmake install".into());
+        assert_eq!(code(&lines[6]), std::slice::from_ref(&indented));
+        assert_eq!(code(&lines[7]), [indented]);
+        assert_eq!(text(&lines[8]), "after");
+        assert!(code(&lines[8]).is_empty());
+        // Drawn plainly, code is green as before.
+        let plain = markdown(input, 80);
+        assert_eq!(plain[0].spans[1].style, CODE);
+        assert_eq!(plain[3].style, CODE);
     }
 
     #[test]

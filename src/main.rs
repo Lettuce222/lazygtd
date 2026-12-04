@@ -6,6 +6,7 @@ mod background;
 mod backup;
 mod claude_review;
 mod cli;
+mod clipboard;
 mod db_file;
 mod dispatcher;
 mod draft;
@@ -218,10 +219,17 @@ impl DetailText {
             .wrap(Wrap { trim: false })
     }
 
-    /// The link drawn at `(x, y)` of a Details area `width` by `height`
-    /// scrolled by `scroll` rows. Details is drawn again with each link in
-    /// its own colour, wrapped the same way, and the cell's colour names it.
-    fn link_at(&self, width: u16, height: u16, scroll: u16, (x, y): (u16, u16)) -> Option<String> {
+    /// The link or code drawn at `(x, y)` of a Details area `width` by
+    /// `height` scrolled by `scroll` rows. Details is drawn again with each
+    /// link and each piece of code in its own colour, wrapped the same way,
+    /// and the cell's colour names it.
+    fn target_at(
+        &self,
+        width: u16,
+        height: u16,
+        scroll: u16,
+        (x, y): (u16, u16),
+    ) -> Option<render::Target> {
         if x >= width || y >= height || self.question.is_some() {
             return None;
         }
@@ -231,7 +239,71 @@ impl DetailText {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(paragraph, area, &mut buffer);
         let fg = buffer.cell((x, y))?.fg;
-        links.target(fg).map(str::to_owned)
+        links.target(fg).cloned()
+    }
+
+    /// The text from `from` to `to` (rows of the whole text, columns inside
+    /// the border, both ends included) as Details draws it `width` wide: one
+    /// line per row, without trailing blanks or the conversation's bars.
+    fn selected_text(&self, width: u16, from: (usize, u16), to: (usize, u16)) -> String {
+        let paragraph = self.paragraph(width, &mut render::Links::default());
+        let rows = paragraph
+            .line_count(width.max(1))
+            .min(usize::from(u16::MAX));
+        let area = Rect::new(0, 0, width, rows as u16);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(paragraph, area, &mut buffer);
+        // Rows of the conversation start with a bar two cells wide.
+        let bars_from = if self.question.is_none() && !self.turns.is_empty() {
+            Paragraph::new(render::markdown(&self.title, width))
+                .wrap(Wrap { trim: false })
+                .line_count(width.max(1))
+                + 1
+        } else {
+            usize::MAX
+        };
+        let mut lines = Vec::new();
+        for row in from.0..=to.0.min(rows.saturating_sub(1)) {
+            let first = if row == from.0 { from.1 } else { 0 };
+            let first = if row >= bars_from {
+                first.max(2)
+            } else {
+                first
+            };
+            let last = if row == to.0 { to.1 } else { u16::MAX };
+            let mut line = String::new();
+            let mut x = 0;
+            while x < width {
+                let symbol = buffer.cell((x, row as u16)).map_or(" ", |c| c.symbol());
+                if (first..=last).contains(&x) {
+                    line.push_str(symbol);
+                }
+                x += u16::try_from(unicode_width::UnicodeWidthStr::width(symbol))
+                    .unwrap_or(1)
+                    .max(1);
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        lines.join("\n")
+    }
+}
+
+/// A drag over Details: where it started and where it is now, as (row of the
+/// whole text, column inside the border).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Selection {
+    anchor: (usize, u16),
+    head: (usize, u16),
+}
+
+impl Selection {
+    fn span(self) -> ((usize, u16), (usize, u16)) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    fn contains(self, at: (usize, u16)) -> bool {
+        let (from, to) = self.span();
+        (from..=to).contains(&at)
     }
 }
 
@@ -290,6 +362,14 @@ struct Desk {
     pending_no: Option<i64>,
     /// Advances once per redraw tick so the "being handled" mark spins.
     spin: usize,
+    /// Where the left button went down in Details (on screen, and in the
+    /// text), until it comes up: a click if it did not move, else a drag.
+    press: Option<(Position, (usize, u16))>,
+    /// What a drag in Details went over; drawn reversed until the next
+    /// click or key.
+    selection: Option<Selection>,
+    /// Copies text and says where it went (the clipboard, outside tests).
+    copier: fn(&str) -> Result<&'static str, String>,
     /// Whether the TUI asks the terminal for clicks and the wheel. Off lets
     /// the terminal (or tmux) select text with a plain drag.
     mouse: bool,
@@ -312,7 +392,9 @@ struct Desk {
 impl Desk {
     #[cfg(test)]
     fn demo() -> Self {
-        Self::new(Box::new(Sqlite::demo().unwrap()), true).unwrap()
+        let mut desk = Self::new(Box::new(Sqlite::demo().unwrap()), true).unwrap();
+        desk.copier = |_| Ok("テスト");
+        desk
     }
 
     fn new(store: Box<dyn Store>, demo: bool) -> Result<Self, StoreError> {
@@ -349,6 +431,9 @@ impl Desk {
             can_confirm: false,
             edit_request: None,
             run_request: None,
+            press: None,
+            selection: None,
+            copier: clipboard::copy,
             question_scroll: 0,
             question_end: u16::MAX,
             question_page: QUESTION_PAGE,
@@ -711,7 +796,20 @@ impl Desk {
     fn mouse(&mut self, event: MouseEvent) {
         let at = Position::new(event.column, event.row);
         let down = match event.kind {
-            MouseEventKind::Down(MouseButton::Left) => return self.click(at),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
+                // In Details, a press waits: it is a click or a drag.
+                self.press = (self.hits.popup.is_none())
+                    .then(|| self.in_detail(at))
+                    .flatten()
+                    .map(|text| (at, text));
+                if self.press.is_none() {
+                    self.click(at);
+                }
+                return;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => return self.drag(at),
+            MouseEventKind::Up(MouseButton::Left) => return self.release(),
             MouseEventKind::ScrollDown => true,
             MouseEventKind::ScrollUp => false,
             _ => return,
@@ -733,6 +831,82 @@ impl Desk {
             }
             self.move_row(down, false);
         }
+    }
+
+    /// Where `at` falls in the text of Details: (row of the whole text,
+    /// column inside the border). Outside Details, none.
+    fn in_detail(&self, at: Position) -> Option<(usize, u16)> {
+        let inner = Block::bordered().inner(self.hits.detail);
+        inner.contains(at).then(|| {
+            (
+                usize::from(self.detail_scroll) + usize::from(at.y - inner.y),
+                at.x - inner.x,
+            )
+        })
+    }
+
+    /// A drag from a press in Details selects the text it goes over, and
+    /// only that: past the border it stops at the edge, and above or below
+    /// Details it scrolls.
+    fn drag(&mut self, at: Position) {
+        let Some((_, anchor)) = self.press else {
+            return;
+        };
+        let inner = Block::bordered().inner(self.hits.detail);
+        if inner.is_empty() {
+            return;
+        }
+        if at.y < inner.y {
+            self.scroll_detail(false, 1);
+        } else if at.y >= inner.bottom() {
+            self.scroll_detail(true, 1);
+        }
+        let x = at.x.clamp(inner.x, inner.right() - 1);
+        let y = at.y.clamp(inner.y, inner.bottom() - 1);
+        let head = self
+            .in_detail(Position::new(x, y))
+            .expect("clamped into Details");
+        self.selection = Some(Selection { anchor, head });
+    }
+
+    /// The button came up: a drag copies what it selected; a press that did
+    /// not move is a click.
+    fn release(&mut self) {
+        let Some((at, _)) = self.press.take() else {
+            return;
+        };
+        match self.selection {
+            Some(selection) if selection.anchor != selection.head => {
+                let (from, to) = selection.span();
+                let width = Block::bordered().inner(self.hits.detail).width;
+                let text = self.hits.detail_text.selected_text(width, from, to);
+                self.copy(&text);
+            }
+            _ => {
+                self.selection = None;
+                self.click(at);
+            }
+        }
+    }
+
+    /// Copies `text` and says so in the status line.
+    fn copy(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            self.status = "コピーするものがありません".into();
+            return;
+        }
+        self.status = match (self.copier)(text) {
+            Ok(place) => {
+                let lines = text.lines().count();
+                let first = text.lines().next().unwrap_or_default();
+                let mut shown: String = first.chars().take(40).collect();
+                if shown.len() < first.len() || lines > 1 {
+                    shown.push('…');
+                }
+                format!("コピーしました（{place}・{lines} 行）: {shown}")
+            }
+            Err(e) => format!("コピーできません: {e}"),
+        };
     }
 
     fn scroll_detail(&mut self, down: bool, rows: u16) {
@@ -784,9 +958,12 @@ impl Desk {
             return;
         }
         if self.hits.popup.is_none()
-            && let Some(url) = self.link_at(at)
+            && let Some(target) = self.target_at(at)
         {
-            self.open_link(&url);
+            match target {
+                render::Target::Link(url) => self.open_link(&url),
+                render::Target::Code(code) => self.copy(&code),
+            }
             return;
         }
         if let Some(popup) = self.hits.popup {
@@ -854,12 +1031,21 @@ impl Desk {
     }
 
     /// The link drawn under `at` in Details, as of the last frame.
+    #[cfg(test)]
     fn link_at(&self, at: Position) -> Option<String> {
+        match self.target_at(at)? {
+            render::Target::Link(url) => Some(url),
+            render::Target::Code(_) => None,
+        }
+    }
+
+    /// The link or code drawn under `at` in Details, as of the last frame.
+    fn target_at(&self, at: Position) -> Option<render::Target> {
         let inner = Block::bordered().inner(self.hits.detail);
         if !inner.contains(at) {
             return None;
         }
-        self.hits.detail_text.link_at(
+        self.hits.detail_text.target_at(
             inner.width,
             inner.height,
             self.detail_scroll,
@@ -930,6 +1116,7 @@ impl Desk {
         {
             return false;
         }
+        self.selection = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.outgoing.is_none() {
                 return true;
@@ -2483,6 +2670,19 @@ impl Desk {
             paragraph.block(block).scroll((self.detail_scroll, 0)),
             detail,
         );
+        if let Some(selection) = self.selection {
+            let buffer = f.buffer_mut();
+            for y in inner.top()..inner.bottom() {
+                let row = usize::from(self.detail_scroll) + usize::from(y - inner.y);
+                for x in inner.left()..inner.right() {
+                    if selection.contains((row, x - inner.x))
+                        && let Some(cell) = buffer.cell_mut((x, y))
+                    {
+                        cell.modifier.insert(Modifier::REVERSED);
+                    }
+                }
+            }
+        }
         if self.detail_max > 0 {
             // The thumb rides the right border, between the corners.
             let track = Rect {
@@ -2579,7 +2779,7 @@ impl Desk {
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
             Mode::Help => {
-                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it\n?: help   q: close this panel or quit".into(), 13));
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\n?: help   q: close this panel or quit".into(), 13));
             }
             Mode::Add(draft) => {
                 let (rect, field) = editor_popup(
@@ -3649,9 +3849,10 @@ pub(crate) struct TuiExtras {
     pub agents: Option<agent_pane::Watch>,
 }
 
-/// Asks the terminal for clicks and the wheel only (mode 1000, SGR
-/// coordinates 1006). Without drag and motion reporting the terminal sends
-/// far fewer events, and Shift+drag still selects text in most terminals.
+/// Asks the terminal for clicks, drags and the wheel (mode 1002, SGR
+/// coordinates 1006). Motion is reported only while a button is held, so a
+/// drag in Details can select its text; Shift+drag still selects text in
+/// the terminal in most terminals.
 #[cfg(not(windows))]
 struct MouseReporting(bool);
 
@@ -3659,9 +3860,9 @@ struct MouseReporting(bool);
 impl crossterm::Command for MouseReporting {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
         f.write_str(if self.0 {
-            "\x1b[?1000h\x1b[?1006h"
+            "\x1b[?1002h\x1b[?1006h"
         } else {
-            "\x1b[?1006l\x1b[?1000l"
+            "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
         })
     }
 }
@@ -5314,6 +5515,127 @@ mod tests {
             desk.link_at(at(target)).as_deref(),
             Some("file:///tmp/synthetic.md")
         );
+    }
+
+    thread_local! {
+        static COPIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_copy(text: &str) -> Result<&'static str, String> {
+        COPIED.with(|c| c.borrow_mut().push(text.to_owned()));
+        Ok("テスト")
+    }
+
+    fn copied() -> Vec<String> {
+        COPIED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    /// A press and a release at `at`, as the terminal reports a click.
+    fn tap(desk: &mut Desk, at: (u16, u16)) {
+        click(desk, at);
+        mouse_at(desk, MouseEventKind::Up(MouseButton::Left), at);
+    }
+
+    fn drag(desk: &mut Desk, from: (u16, u16), to: (u16, u16)) {
+        click(desk, from);
+        mouse_at(desk, MouseEventKind::Drag(MouseButton::Left), to);
+        mouse_at(desk, MouseEventKind::Up(MouseButton::Left), to);
+    }
+
+    fn details_with(body: &str) -> (Desk, Vec<String>) {
+        let mut desk = Desk::demo();
+        desk.copier = record_copy;
+        desk.store
+            .add_with_body("Synthetic copy", body, "user")
+            .unwrap();
+        desk.reload().unwrap();
+        desk.select(INBOX);
+        let screen = view(&mut desk, 120, 30);
+        tap(&mut desk, locate(&screen, "Synthetic copy"));
+        let screen = view(&mut desk, 120, 30);
+        copied();
+        (desk, screen)
+    }
+
+    #[test]
+    fn a_click_on_code_in_details_copies_all_of_it() {
+        let (mut desk, screen) = details_with(
+            "run `cargo test --locked` then\n\n```sh\ngit fetch origin\ngit merge origin/main\n```\n\nand https://example.invalid/x",
+        );
+        tap(&mut desk, locate(&screen, "test --locked"));
+        assert_eq!(copied(), ["cargo test --locked"]);
+        assert!(desk.status.starts_with("コピーしました"), "{}", desk.status);
+        // Any row of a block copies the whole block.
+        tap(&mut desk, locate(&screen, "origin/main"));
+        assert_eq!(copied(), ["git fetch origin\ngit merge origin/main"]);
+        // Plain text copies nothing; a link still opens and is not copied.
+        tap(&mut desk, locate(&screen, "then"));
+        assert!(copied().is_empty());
+        assert_eq!(
+            desk.link_at(Position::new(
+                locate(&screen, "example.invalid").0,
+                locate(&screen, "example.invalid").1
+            ))
+            .as_deref(),
+            Some("https://example.invalid/x")
+        );
+    }
+
+    #[test]
+    fn a_drag_in_details_copies_only_what_details_shows() {
+        let (mut desk, screen) = details_with("first line here\nsecond line here\nthird");
+        let detail = Block::bordered().inner(desk.hits.detail);
+        let (x, y) = locate(&screen, "line here");
+        // From "line" in the first row to past the right edge of Details in
+        // the second: the row ends there, and nothing beside Details joins.
+        drag(&mut desk, (x, y), (119, y + 1));
+        assert_eq!(copied(), ["line here\nsecond line here"]);
+        assert!(desk.status.contains("2 行"), "{}", desk.status);
+        assert_eq!(
+            desk.selection.unwrap().span(),
+            (
+                (usize::from(y - detail.y), x - detail.x),
+                (usize::from(y + 1 - detail.y), detail.width - 1)
+            )
+        );
+        // Past the left border, into the boxes, it stops at the row's start.
+        drag(&mut desk, (x, y), (0, y + 1));
+        assert_eq!(copied(), ["line here\ns"]);
+        // The selection shows reversed until the next key.
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| desk.draw(frame)).unwrap();
+        let cell = &term.backend().buffer()[(x, y)];
+        assert!(cell.modifier.contains(Modifier::REVERSED));
+        press(&mut desk, 'j');
+        assert_eq!(desk.selection, None);
+
+        // Backwards, from the end of a row to the start of the one above.
+        let (x, y) = locate(&screen, "third");
+        drag(&mut desk, (x + 2, y), (detail.x, y - 1));
+        assert_eq!(copied(), ["second line here\nthi"]);
+    }
+
+    #[test]
+    fn a_drag_over_the_conversation_leaves_out_its_bars() {
+        let mut desk = Desk::demo();
+        desk.copier = record_copy;
+        let item = desk
+            .store
+            .add_with_body("Synthetic talk", "", "user")
+            .unwrap();
+        desk.store
+            .send_message(item.id, item.revision, "run make check please", "user")
+            .unwrap();
+        desk.reload().unwrap();
+        desk.select(INBOX);
+        let screen = view(&mut desk, 120, 30);
+        tap(&mut desk, locate(&screen, "Synthetic talk"));
+        let screen = view(&mut desk, 120, 30);
+        copied();
+        let detail = Block::bordered().inner(desk.hits.detail);
+        let (_, y) = locate(&screen, "run make check");
+        drag(&mut desk, (detail.x, y), (detail.right() - 1, y));
+        assert_eq!(copied(), ["run make check please"]);
     }
 
     #[test]
