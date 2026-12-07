@@ -124,6 +124,11 @@ check; `lazygtd update` switches it back to the newest release.
   the OS opener (Finder on macOS); a bundle such as `.app` is only revealed,
   and an executable that is not text is not opened. Other schemes are not
   opened.
+  leaf itself opens the links inside a file only on Ctrl+click. To run leaf
+  through a script of your own, set `LAZYGTD_LEAF_VIEW` to the absolute path
+  of a Python script; Markdown then opens with `python3 SCRIPT --editor EDITOR
+  -- LEAF FILE`. Without the variable, the script or `python3` (and on
+  Windows), leaf runs directly as above.
   See the [Japanese demo walkthrough](docs/spec-progress.md).
 
 ```text
