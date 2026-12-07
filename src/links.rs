@@ -4,6 +4,8 @@
 //!
 //! - `http`/`https`: the OS opener (macOS `open`, `xdg-open`, Explorer).
 //! - `file://` Markdown: `leaf --watch` when it is installed, else the editor.
+//!   `$LAZYGTD_LEAF_VIEW` may name a Python script that runs leaf instead
+//!   (to open the links inside it on a click, say).
 //! - `file://` text: the editor (`$LAZYGTD_EDITOR`, `$EDITOR`, or `nvim`),
 //!   at the line of a `#L<n>` fragment when it is vi-like.
 //! - `file://` folders and files that are not text: the OS opener.
@@ -93,10 +95,32 @@ pub(crate) fn launch(plan: Plan) -> io::Result<()> {
     }
 }
 
+/// The user's own script that runs leaf, called as
+/// `python3 SCRIPT --editor EDITOR -- LEAF FILE`.
+struct LeafView {
+    python: PathBuf,
+    script: PathBuf,
+}
+
+impl LeafView {
+    /// `None`, so that leaf runs directly, unless the script is an absolute
+    /// path to a file and there is a Python to run it. Such a script needs a
+    /// pty, so Windows never uses one.
+    fn new(script: Option<OsString>, python: Option<PathBuf>) -> Option<Self> {
+        let script = PathBuf::from(script?);
+        (cfg!(unix) && script.is_absolute() && script.is_file()).then_some(())?;
+        Some(LeafView {
+            python: python?,
+            script,
+        })
+    }
+}
+
 /// What the plan depends on besides the link and the file it names.
 pub(crate) struct Env {
     tmux: bool,
     leaf: Option<PathBuf>,
+    leaf_view: Option<LeafView>,
     editor: OsString,
     home: PathBuf,
 }
@@ -111,6 +135,7 @@ impl Env {
         Env {
             tmux: env::var_os("TMUX").is_some_and(|s| !s.is_empty()),
             leaf: find_program("leaf"),
+            leaf_view: LeafView::new(env::var_os("LAZYGTD_LEAF_VIEW"), find_program("python3")),
             editor,
             home: env::var_os("HOME").map_or_else(env::temp_dir, PathBuf::from),
         }
@@ -182,7 +207,16 @@ fn plan_with(url: &str, env: &Env) -> Result<Plan, String> {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
     let viewer = match (&env.leaf, markdown) {
         // leaf cannot jump to a line; --watch follows edits.
-        (Some(leaf), true) => Command::new(leaf, &dir).arg("--watch").arg("--").arg(&path),
+        (Some(leaf), true) => match &env.leaf_view {
+            Some(view) => Command::new(&view.python, &dir)
+                .arg(&view.script)
+                .arg("--editor")
+                .arg(&env.editor)
+                .arg("--")
+                .arg(leaf)
+                .arg(&path),
+            None => Command::new(leaf, &dir).arg("--watch").arg("--").arg(&path),
+        },
         _ => {
             let mut editor = Command::new(&env.editor, &dir);
             if let Some(line) = line
@@ -318,6 +352,7 @@ mod tests {
         Env {
             tmux,
             leaf: leaf.then(|| PathBuf::from("/bin/leaf")),
+            leaf_view: None,
             editor: "nvim".into(),
             home: PathBuf::from("/"),
         }
@@ -376,6 +411,67 @@ mod tests {
         assert_eq!(cmd.args[0], "display-popup");
         assert_eq!(cmd.args[9], " a.rs ");
         assert_eq!(cmd.args[10..], ["nvim", "+12", "--", txt.to_str().unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leaf_view_script_runs_leaf_for_markdown_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("view.py");
+        fs::write(&script, "").unwrap();
+        let md = dir.path().join("a.md");
+        fs::write(&md, "# a\n").unwrap();
+        let txt = dir.path().join("a.txt");
+        fs::write(&txt, "a\n").unwrap();
+        let with_view = |tmux, leaf| Env {
+            leaf_view: LeafView::new(Some(script.clone().into()), Some("/bin/python3".into())),
+            ..env(tmux, leaf)
+        };
+        let expected = [
+            "/bin/python3",
+            script.to_str().unwrap(),
+            "--editor",
+            "nvim",
+            "--",
+            "/bin/leaf",
+            md.to_str().unwrap(),
+        ];
+
+        let Ok(Plan::Foreground(cmd)) = plan_with(&file_url(&md), &with_view(false, true)) else {
+            panic!("foreground");
+        };
+        assert_eq!(cmd.program, expected[0]);
+        assert_eq!(cmd.args, expected[1..]);
+        let Ok(Plan::Background(cmd)) = plan_with(&file_url(&md), &with_view(true, true)) else {
+            panic!("popup");
+        };
+        assert_eq!(cmd.args[10..], expected);
+
+        // Other text, and Markdown without leaf, still go to the editor.
+        for (path, leaf) in [(&txt, true), (&md, false)] {
+            let Ok(Plan::Foreground(cmd)) = plan_with(&file_url(path), &with_view(false, leaf))
+            else {
+                panic!("foreground");
+            };
+            assert_eq!(cmd.program, "nvim");
+        }
+    }
+
+    #[test]
+    fn an_unusable_leaf_view_script_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("view.py");
+        let python = || Some(PathBuf::from("/bin/python3"));
+        assert!(LeafView::new(None, python()).is_none());
+        assert!(LeafView::new(Some("".into()), python()).is_none());
+        assert!(LeafView::new(Some("Cargo.toml".into()), python()).is_none());
+        assert!(LeafView::new(Some(script.clone().into()), python()).is_none());
+        fs::write(&script, "").unwrap();
+        assert!(LeafView::new(Some(script.clone().into()), None).is_none());
+        assert_eq!(
+            LeafView::new(Some(script.into()), python()).is_some(),
+            cfg!(unix)
+        );
     }
 
     #[test]
