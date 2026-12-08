@@ -57,7 +57,7 @@ check; `lazygtd update` switches it back to the newest release.
   use the default protected local profile, or a private user-owned directory.
   There is no database encryption.
 - With no command, open the TUI. Use a terminal of at least 66 columns and
-  27 rows. `1`–`6`, `h`/`l` or Tab/Shift+Tab select a box; `j`/`k`
+  27 rows. `1`–`6`, `h`/`l` or Tab/Shift+Tab select a box, `0` the Agents pane; `j`/`k`
   select a row (wrapping at the ends); `c` opens an Inbox draft: first line title,
   following lines body. Ctrl+J or Shift+Enter inserts a line (if the terminal
   distinguishes it); Enter saves. In every input field the cursor is shown and
@@ -68,7 +68,7 @@ check; `lazygtd update` switches it back to the newest release.
   reply box or the filter is open, Ctrl+D/U edit the text there, so only Page
   Down/Up scroll the detail; its border names the keys that scroll right now.
   `f` then a number moves the task; `x`
-  marks it done; `r` reloads; `?` shows help; `q` closes help or quits.
+  marks it done; `X` lists done items; `r` reloads; `?` shows help; `q` closes help or quits.
   Next Actions includes tasks that need your review, due confirmations, and active
   approval waits. Entries can also remain visible in their original project
   or waiting box. Legacy review/desk data is shown in Next Actions without changes
@@ -187,8 +187,21 @@ box, as `4 連絡待ち` is. It lists each agent at work with the same marks: th
 orchestrator (`窓口`), each worker bound to an item (the first line of the
 item's directions is `worker: <session name>`) that holds your words, waits for
 them or runs, and lazygtd's own runs. A row names the item and what the agent
-does now (`⠋ impl-x #52 · 届けて2分 · 題名`); a click on it selects the item.
-That much comes from the database alone. Open the TUI with
+does now (`⠋ impl-x #52 · 届けて2分 · 題名`).
+`0` (or a click on a row) gives the pane the focus: `j`/`k` pick an agent, and
+Details shows the conversation with it, drawn like an item's, ending with what
+it does now. `Enter` writes to it, `g` (or a second click) opens its item, and
+`Esc` goes back to the box. The conversation joins two sources by time: the
+item's messages in the database, with `◌`, `⠋` and `●` for where your words
+stand, and, with `--watch-agents`, the end of the session's Claude Code
+transcript (`~/.claude/projects/*/<session>.jsonl`), read on its own thread.
+From the transcript only words are shown: what the agent was asked, what it
+wrote and what a worker reported, long ones cut short; no tool calls or output.
+A message goes onto the item the worker holds. A worker without one gets a new
+item in `4 連絡待ち` bound to it, and words to the orchestrator go onto one item
+of their own, `窓口との会話` in `6 資料`, reused while it is open. The orchestrator
+hands them over as it does any reply, and a message is never an approval.
+The rows come from the database alone. Open the TUI with
 `--watch-agents /absolute/path/to/claude` to also read `claude agents --json`
 every few seconds on its own thread, so rows show running sessions that are
 busy and the step each is on (`⠋ impl-x #52 · 実装する（2/4） · ゴール`), read from

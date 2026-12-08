@@ -106,6 +106,9 @@ pub trait Store {
         })
     }
     fn create(&mut self, new: &NewItem<'_>) -> Result<Item>;
+    /// A new item that starts with the user's words to an agent, in one
+    /// transaction: a watcher never sees it without its worker or its words.
+    fn start_talk(&mut self, new: &NewTalk<'_>, actor: &str) -> Result<Item>;
     fn edit_body(&mut self, id: i64, rev: i64, body: &str, actor: &str) -> Result<Item>;
     fn retitle(&mut self, id: i64, rev: i64, title: &str, actor: &str) -> Result<Item>;
     fn move_to(&mut self, id: i64, rev: i64, dest: &str, actor: &str) -> Result<Item>;
@@ -257,6 +260,18 @@ pub struct NewItem<'a> {
     pub assignee: Option<&'a str>,
     pub meta: Vec<(planning::PlanField, String)>,
     pub actor: &'a str,
+}
+
+/// An item made for a message to an agent that holds none.
+pub struct NewTalk<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub box_id: &'a str,
+    pub assignee: &'a str,
+    pub instructions: &'a str,
+    pub meta: (planning::PlanField, &'a str),
+    /// The user's message.
+    pub text: &'a str,
 }
 
 enum Change<'a> {
@@ -860,6 +875,70 @@ fn record(tx: &Connection, item: &Item, kind: &str, actor: &str) -> Result<()> {
     Ok(())
 }
 
+/// Insert a new item and its add event inside the caller's transaction.
+fn create(tx: &Connection, new: &NewItem<'_>) -> Result<Item> {
+    let body = checked_body(new.body)?;
+    let title = validate(
+        new.title,
+        500,
+        "title must be 1–500 characters without controls",
+    )?;
+    let actor = actor(new.actor)?;
+    let box_id = new.box_id.unwrap_or("inbox");
+    if !BOX_IDS.contains(&box_id) {
+        return Err(StoreError::Invalid("unknown box"));
+    }
+    let assignee = new.assignee.unwrap_or("me");
+    if !["me", "agent"].contains(&assignee) {
+        return Err(StoreError::Invalid("assignee must be me or agent"));
+    }
+    let mut plan = serde_json::Map::new();
+    for (field, value) in &new.meta {
+        planning::check_box(*field, box_id)?;
+        let value = planning::normalize(*field, value)?;
+        if plan.insert(field.key().into(), value).is_some() {
+            return Err(StoreError::Invalid("give each planning field at most once"));
+        }
+    }
+    plan.retain(|_, value| !value.is_null() && value != &serde_json::json!([]));
+    // A move into a box records the day it started there; creating straight
+    // into a box does the same unless the caller gives that day.
+    if box_id != "inbox" && !plan.contains_key("since") {
+        plan.insert("since".into(), planning::today(tx)?.into());
+    }
+    let mut details = serde_json::json!({ "body": body });
+    if !plan.is_empty() {
+        details["planning"] = plan.into();
+    }
+    tx.execute(
+        "INSERT INTO item(revision,title,box_id,done,assignee,details) VALUES (1,?,?,0,?,json(?))",
+        params![title, box_id, assignee, details.to_string()],
+    )?;
+    let item = show(tx, tx.last_insert_rowid())?;
+    record(tx, &item, "add", actor)?;
+    Ok(item)
+}
+
+fn message_text(text: &str) -> Result<String> {
+    let text = checked_body(text.trim())?;
+    if text.is_empty() || text.len() > 16_000 {
+        return Err(StoreError::Invalid("instruction must be 1–16000 bytes"));
+    }
+    Ok(text)
+}
+
+/// The user has spoken; the agent moves next until it replies or hands back.
+fn add_message(tx: &Connection, id: i64, text: &str, actor: &str) -> Result<Item> {
+    talk::user(tx, id, text)?;
+    tx.execute(
+        "UPDATE item SET revision=revision+1,details=json_set(details,'$.agent_turn',json('true')) WHERE id=?",
+        [id],
+    )?;
+    let item = show(tx, id)?;
+    record(tx, &item, "message", actor)?;
+    Ok(item)
+}
+
 fn require_idle(tx: &Connection, id: i64) -> Result<()> {
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_run WHERE item_id=? AND state='running')",
@@ -993,49 +1072,35 @@ impl Store for Sqlite {
     fn show(&self, id: i64) -> Result<Item> {
         show(&self.0, id)
     }
-    fn create(&mut self, new: &NewItem<'_>) -> Result<Item> {
-        let body = checked_body(new.body)?;
-        let title = validate(
-            new.title,
-            500,
-            "title must be 1–500 characters without controls",
-        )?;
-        let actor = actor(new.actor)?;
-        let box_id = new.box_id.unwrap_or("inbox");
-        if !BOX_IDS.contains(&box_id) {
-            return Err(StoreError::Invalid("unknown box"));
-        }
-        let assignee = new.assignee.unwrap_or("me");
-        if !["me", "agent"].contains(&assignee) {
-            return Err(StoreError::Invalid("assignee must be me or agent"));
-        }
-        let mut plan = serde_json::Map::new();
-        for (field, value) in &new.meta {
-            planning::check_box(*field, box_id)?;
-            let value = planning::normalize(*field, value)?;
-            if plan.insert(field.key().into(), value).is_some() {
-                return Err(StoreError::Invalid("give each planning field at most once"));
-            }
-        }
-        plan.retain(|_, value| !value.is_null() && value != &serde_json::json!([]));
+    fn start_talk(&mut self, new: &NewTalk<'_>, actor: &str) -> Result<Item> {
+        let text = message_text(new.text)?;
+        let actor = self::actor(actor)?;
+        let (field, value) = new.meta;
+        let item = NewItem {
+            title: new.title,
+            body: new.body,
+            box_id: Some(new.box_id),
+            assignee: Some(new.assignee),
+            meta: vec![(field, value.to_owned())],
+            actor,
+        };
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A move into a box records the day it started there; creating straight
-        // into a box does the same unless the caller gives that day.
-        if box_id != "inbox" && !plan.contains_key("since") {
-            plan.insert("since".into(), planning::today(&tx)?.into());
-        }
-        let mut details = serde_json::json!({ "body": body });
-        if !plan.is_empty() {
-            details["planning"] = plan.into();
-        }
+        let id = create(&tx, &item)?.id;
         tx.execute(
-            "INSERT INTO item(revision,title,box_id,done,assignee,details) VALUES (1,?,?,0,?,json(?))",
-            params![title, box_id, assignee, details.to_string()],
+            "UPDATE item SET instructions=? WHERE id=?",
+            params![new.instructions, id],
         )?;
-        let item = show(&tx, tx.last_insert_rowid())?;
-        record(&tx, &item, "add", actor)?;
+        let item = add_message(&tx, id, &text, actor)?;
+        tx.commit()?;
+        Ok(item)
+    }
+    fn create(&mut self, new: &NewItem<'_>) -> Result<Item> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let item = create(&tx, new)?;
         tx.commit()?;
         Ok(item)
     }
@@ -1183,10 +1248,7 @@ impl Store for Sqlite {
         Ok(talk::list(&self.0, id)?)
     }
     fn send_message(&mut self, id: i64, rev: i64, text: &str, actor: &str) -> Result<Item> {
-        let text = checked_body(text.trim())?;
-        if text.is_empty() || text.len() > 16_000 {
-            return Err(StoreError::Invalid("instruction must be 1–16000 bytes"));
-        }
+        let text = message_text(text)?;
         let actor = self::actor(actor)?;
         let tx = self
             .0
@@ -1198,14 +1260,7 @@ impl Store for Sqlite {
                 "too much queued text; run the pending instructions first",
             ));
         }
-        talk::user(&tx, id, &text)?;
-        // The user has spoken; the agent moves next until it replies or hands back.
-        tx.execute(
-            "UPDATE item SET revision=revision+1,details=json_set(details,'$.agent_turn',json('true')) WHERE id=?",
-            [id],
-        )?;
-        let item = show(&tx, id)?;
-        record(&tx, &item, "message", actor)?;
+        let item = add_message(&tx, id, &text, actor)?;
         tx.commit()?;
         Ok(item)
     }

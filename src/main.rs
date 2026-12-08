@@ -1,4 +1,6 @@
 mod agent;
+mod agent_desk;
+mod agent_log;
 mod agent_pane;
 mod approval_hook;
 mod approval_server;
@@ -130,6 +132,8 @@ enum Mode {
     EditBody(Item, Draft),
     Filter(Draft),
     Compose(Item, Draft),
+    /// A message to an agent that holds no item to write it on.
+    Tell(agent_pane::Who, Draft),
     Plan(Item, Draft),
     Steps(i64, usize),
     StepInput(i64, usize, bool, Draft),
@@ -178,9 +182,9 @@ struct Hits {
     popup: Option<Rect>,
     /// The input field being typed in.
     field: Option<Rect>,
-    /// The Agents pane, and the item each of its rows is about.
+    /// The Agents pane, and the agent on each of its rows.
     agents: Rect,
-    agent_rows: Vec<Option<i64>>,
+    agent_rows: Vec<agent_pane::Who>,
 }
 
 /// The text Details shows: the item's summary, then its conversation.
@@ -386,6 +390,8 @@ struct Desk {
     /// An item the Agents pane holds, picked from the pane: it stays under
     /// Waiting For while it is the selection, so Details can show it.
     pinned: Option<i64>,
+    /// `0`: the Agents pane has the focus instead of a box.
+    agents: agent_desk::AgentFocus,
     mode: Mode,
 }
 
@@ -451,6 +457,7 @@ impl Desk {
             agent_rx: None,
             agent_polled: None,
             pinned: None,
+            agents: Default::default(),
             mode: Mode::Desk,
         };
         desk.reload()?;
@@ -491,10 +498,10 @@ impl Desk {
             .collect()
     }
 
-    /// The task under the cursor; none while a question has the focus, so
-    /// keys that change a task never reach one hidden behind a question.
+    /// The task under the cursor; none while a question or the Agents pane
+    /// has the focus, so keys that change a task never reach a hidden one.
     fn picked(&self) -> Option<&Item> {
-        if self.focused().is_some() {
+        if self.agents.on || self.focused().is_some() {
             return None;
         }
         self.row_item()
@@ -509,7 +516,7 @@ impl Desk {
     fn focused(&self) -> Option<&questions::Question> {
         let id = self
             .focused_question
-            .filter(|_| self.selected_box == NEXT)?;
+            .filter(|_| self.selected_box == NEXT && !self.agents.on)?;
         self.questions.iter().find(|q| q.id == id)
     }
 
@@ -731,7 +738,8 @@ impl Desk {
             .iter()
             .position(|i| Some(i.id) == selected)
             .unwrap_or(self.selected_row.min(rows.len().saturating_sub(1)));
-        if selected != self.row_item().map(|x| x.id) && self.focused().is_none() {
+        if selected != self.row_item().map(|x| x.id) && self.focused().is_none() && !self.agents.on
+        {
             self.detail_scroll = 0;
         }
         Ok(())
@@ -746,6 +754,7 @@ impl Desk {
                     format!("Saved #{} but refresh failed: {e}", item.id)
                 } else {
                     if !item.done {
+                        self.leave_agents();
                         self.focus_question(None);
                         self.selected_box = if item.agent_review {
                             NEXT
@@ -774,6 +783,7 @@ impl Desk {
     }
 
     fn select(&mut self, i: usize) {
+        self.leave_agents();
         let clear = !self.query.is_empty();
         self.query.clear();
         self.detail_scroll = 0;
@@ -829,7 +839,14 @@ impl Desk {
                 self.select(i);
                 return;
             }
+            self.leave_agents();
             self.move_row(down, false);
+        } else if matches!(self.mode, Mode::Desk) && self.hits.agents.contains(at) {
+            if self.agents.on {
+                self.move_agent(down, false);
+            } else {
+                self.focus_agents();
+            }
         }
     }
 
@@ -920,7 +937,10 @@ impl Desk {
     /// An input field is open beside Details, with no popup over it. Its
     /// emacs keys take Ctrl+D/U, so only PgDn/PgUp scroll Details there.
     fn typing_beside_details(&self) -> bool {
-        matches!(self.mode, Mode::Compose(..) | Mode::Filter(_))
+        matches!(
+            self.mode,
+            Mode::Compose(..) | Mode::Tell(..) | Mode::Filter(_)
+        )
     }
 
     fn wheel_popup(&mut self, down: bool) {
@@ -974,7 +994,7 @@ impl Desk {
         }
         match &self.mode {
             Mode::Desk => {}
-            Mode::Compose(_, draft) if !self.hits.compose.contains(at) => {
+            Mode::Compose(_, draft) | Mode::Tell(_, draft) if !self.hits.compose.contains(at) => {
                 if !draft.trim().is_empty() {
                     self.status = "書きかけの返事があります。Enter で送るか Esc で取り消してから選んでください".into();
                     return;
@@ -989,12 +1009,10 @@ impl Desk {
         }
         let pane = self.hits.agents;
         if pane.contains(at) {
-            if at.y > pane.y
-                && at.y + 1 < pane.bottom()
-                && let Some(Some(id)) = self.hits.agent_rows.get(usize::from(at.y - pane.y - 1))
-            {
-                self.focus_held(*id);
-            }
+            let row = (at.y > pane.y && at.y + 1 < pane.bottom())
+                .then(|| self.hits.agent_rows.get(usize::from(at.y - pane.y - 1)))
+                .flatten();
+            self.click_agent(row.cloned());
             return;
         }
         let Some(i) = self.hits.boxes.iter().position(|r| r.contains(at)) else {
@@ -1014,6 +1032,7 @@ impl Desk {
         if i != self.selected_box {
             self.select(i);
         }
+        self.leave_agents();
         match target {
             // A click only focuses a question: answering it takes a key.
             Some(RowTarget::Question(id)) if self.focused_question != Some(id) => {
@@ -1201,6 +1220,9 @@ impl Desk {
                 _ => {}
             }
         }
+        if matches!(self.mode, Mode::Desk) && self.agents.on && self.agent_key(key.code) {
+            return false;
+        }
         match &mut self.mode {
             Mode::LiveReview => {
                 use approval_server::ReviewDecision::*;
@@ -1232,7 +1254,7 @@ impl Desk {
             }
             // Read-only: no key changes a closed item here.
             Mode::Closed(items, row) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q' | '0') => self.mode = Mode::Desk,
+                KeyCode::Esc | KeyCode::Char('q' | 'X') => self.mode = Mode::Desk,
                 KeyCode::Char('j') | KeyCode::Down if *row + 1 < items.len() => *row += 1,
                 KeyCode::Char('k') | KeyCode::Up => *row = row.saturating_sub(1),
                 _ => {}
@@ -1456,23 +1478,7 @@ impl Desk {
                     let to = recipient(item);
                     let result = self.store.send_message(id, item.revision, draft, "user");
                     if result.is_ok() {
-                        self.mode = Mode::Desk;
-                        self.result(result);
-                        self.detail_scroll = u16::MAX;
-                        // Show the agent picking it up without waiting a full poll.
-                        self.agent_polled = None;
-                        if self.demo {
-                            self.mock_due
-                                .insert(id, Instant::now() + Duration::from_millis(900));
-                            self.status = "デモ: エージェントが応答を準備中".into();
-                        } else if self.agent_config.is_some() {
-                            self.confirm_send(id);
-                        } else {
-                            // The orchestrator's watcher forwards it and marks it delivered.
-                            self.status = format!(
-                                "{to}へ送りました。印が ◌ 受け取り待ち → ⠋ 対応中 → ● 返事 と変わります"
-                            );
-                        }
+                        self.sent(result, id, &to);
                     } else if matches!(&result, Err(StoreError::Stale { .. })) {
                         if let Ok(latest) = self.store.show(id) {
                             *item = latest;
@@ -1482,6 +1488,20 @@ impl Desk {
                                 .into();
                     } else if let Err(err) = result {
                         self.status = err.to_string();
+                    }
+                }
+                _ => {}
+            },
+            Mode::Tell(who, draft) => match key.code {
+                KeyCode::Esc => self.mode = Mode::Desk,
+                KeyCode::Enter if !draft.trim().is_empty() => {
+                    let (who, text) = (who.clone(), draft.to_string());
+                    match self.tell_agent(&who, &text) {
+                        Ok(item) => {
+                            let (id, to) = (item.id, recipient(&item));
+                            self.sent(Ok(item), id, &to);
+                        }
+                        Err(e) => self.status = e.to_string(),
                     }
                 }
                 _ => {}
@@ -1679,7 +1699,8 @@ impl Desk {
                         self.status = "この項目に「あなたの番」はありません".into();
                     }
                 }
-                KeyCode::Char('0') => match self.store.list_all() {
+                KeyCode::Char('0') => self.focus_agents(),
+                KeyCode::Char('X') => match self.store.list_all() {
                     Ok(items) => {
                         let closed = items
                             .into_iter()
@@ -1727,12 +1748,38 @@ impl Desk {
         false
     }
 
+    /// The user's words are on an item, waiting to be handed over. In the
+    /// Agents pane the focus stays there; else it follows the item.
+    fn sent(&mut self, result: Result<Item, StoreError>, id: i64, to: &str) {
+        self.mode = Mode::Desk;
+        if !self.agents.on {
+            self.result(result);
+        } else if let Err(e) = self.reload() {
+            self.status = e.to_string();
+            return;
+        }
+        self.detail_scroll = u16::MAX;
+        // Show the agent picking it up without waiting a full poll.
+        self.agent_polled = None;
+        if self.demo {
+            self.mock_due
+                .insert(id, Instant::now() + Duration::from_millis(900));
+            self.status = "デモ: エージェントが応答を準備中".into();
+        } else if self.agent_config.is_some() {
+            self.confirm_send(id);
+        } else {
+            // The orchestrator's watcher forwards it and marks it delivered.
+            self.status =
+                format!("{to}へ送りました。印が ◌ 受け取り待ち → ⠋ 対応中 → ● 返事 と変わります");
+        }
+    }
+
     /// The draft being typed, its byte limit, and whether it takes newlines.
     fn draft_mut(&mut self) -> Option<(&mut Draft, usize, bool)> {
         Some(match &mut self.mode {
             Mode::Add(d) => (d, 32_500, true),
             Mode::EditBody(_, d) => (d, 32_000, true),
-            Mode::Instruct(_, d) | Mode::Compose(_, d) => (d, 16_000, true),
+            Mode::Instruct(_, d) | Mode::Compose(_, d) | Mode::Tell(_, d) => (d, 16_000, true),
             Mode::Filter(d) => (d, 500, false),
             Mode::Plan(_, d) => (d, 8000, false),
             Mode::StepInput(_, _, existing, d) => (d, 16000, !*existing),
@@ -1968,6 +2015,8 @@ impl Desk {
         }
         self.poll_background(now);
         self.poll_agents(now);
+        self.settle_agent();
+        self.poll_log(now);
         self.check_dispatch(now);
         if let Ok(q) = self.store.questions(questions::now()) {
             self.questions = q;
@@ -2121,7 +2170,6 @@ impl Desk {
         });
     }
 
-    /// Select an item where it is listed, as a click on its row would.
     /// Select an item picked from the Agents pane. One the pane holds is
     /// not under Waiting For, so it is pinned there while it is selected.
     fn focus_held(&mut self, id: i64) {
@@ -2134,6 +2182,7 @@ impl Desk {
         self.focus_item(id);
     }
 
+    /// Select an item where it is listed, as a click on its row would.
     fn focus_item(&mut self, id: i64) {
         let found = std::iter::once(self.selected_box)
             .chain(0..BOXES.len())
@@ -2148,6 +2197,7 @@ impl Desk {
         if i != self.selected_box {
             self.select(i);
         }
+        self.leave_agents();
         if self.focused().is_some() {
             self.focus_question(None);
         }
@@ -2216,6 +2266,14 @@ impl Desk {
     }
 
     fn observe_read(&mut self, now: Instant) {
+        if self.agents.on {
+            // An agent's log can be long: only a reply on screen is read.
+            match self.agents.seen.filter(|_| self.mode == Mode::Desk) {
+                Some((id, through)) => self.reading_reply(id, through, now),
+                None => self.reading = None,
+            }
+            return;
+        }
         let Some(item) = self
             .picked()
             .filter(|item| item.unread_reply && matches!(self.mode, Mode::Desk))
@@ -2235,6 +2293,11 @@ impl Desk {
         else {
             return;
         };
+        self.reading_reply(id, through, now);
+    }
+
+    /// A reply on screen counts as read after a moment.
+    fn reading_reply(&mut self, id: i64, through: i64, now: Instant) {
         if let Some((old_id, old_reply, since)) = self.reading
             && (old_id, old_reply) == (id, through)
         {
@@ -2250,13 +2313,9 @@ impl Desk {
     }
 
     /// The Agents pane: one row per agent at work, naming its item and what
-    /// it does now. A click on a row selects the item.
+    /// it does now. `0` or a click picks an agent for Details.
     fn draw_agents(&mut self, f: &mut Frame, rect: Rect) {
-        let sessions = match &self.agent_list {
-            Some(Ok(list)) => Some(list.as_slice()),
-            _ => None,
-        };
-        let rows = agent_pane::rows(&self.open, sessions);
+        let rows = self.agent_rows();
         let working = rows
             .iter()
             .filter(|r| r.phase == agent_pane::Phase::Working)
@@ -2268,53 +2327,47 @@ impl Desk {
         let block = Block::default()
             .borders(Borders::ALL)
             .style(BASE)
-            .title(" エージェント ")
+            .border_style(if self.agents.on { FOCUS } else { BASE })
+            .title(" 0 エージェント ")
             .title_bottom(Line::from(footer).right_aligned());
         self.hits.agents = rect;
         let now = unix_now();
         // Two lines per agent when they all fit, so a long session name
         // does not push out what it does; else one line each.
-        let two = usize::from(rect.height.saturating_sub(2)) >= rows.len() * 2;
-        self.hits.agent_rows.clear();
-        let lines: Vec<ListItem> = if rows.is_empty() {
-            vec![ListItem::new("動いているエージェントはいません").style(DIM)]
-        } else {
-            rows.iter()
-                .flat_map(|row| {
-                    let item = row
-                        .item
-                        .and_then(|id| self.open.iter().find(|item| item.id == id));
-                    let messages = item
-                        .map(|item| self.store.conversation(item.id).unwrap_or_default())
-                        .unwrap_or_default();
-                    let run = item
-                        .filter(|_| row.who == agent_pane::Who::Run)
-                        .and_then(|item| self.store.latest_run(item.id).ok().flatten());
-                    let name = self
-                        .agent_config
-                        .as_ref()
-                        .map_or("エージェント", agent::Config::display_name);
-                    let (head, doing) =
-                        agent_row(row, item, &messages, run.as_ref(), name, now, self.spin);
-                    let style = if row.phase == agent_pane::Phase::Idle {
-                        DIM
-                    } else {
-                        BASE
-                    };
-                    let texts = if two {
-                        vec![head, format!("  {doing}")]
-                    } else {
-                        vec![format!("{head} · {doing}")]
-                    };
-                    self.hits
-                        .agent_rows
-                        .extend(std::iter::repeat_n(row.item, texts.len()));
-                    texts
-                        .into_iter()
-                        .map(move |text| ListItem::new(text).style(style))
-                })
-                .collect()
+        let capacity = usize::from(rect.height.saturating_sub(2));
+        let two = capacity >= rows.len() * 2;
+        let picked = rows
+            .iter()
+            .position(|row| self.agents.on && Some(&row.who) == self.agents.who.as_ref());
+        // One line each may not fit; keep the picked one in view.
+        let offset = match picked {
+            Some(at) if !two => (at + 1).saturating_sub(capacity),
+            _ => 0,
         };
+        let mut lines = Vec::new();
+        self.hits.agent_rows.clear();
+        for (i, row) in rows.iter().enumerate().skip(offset) {
+            let (head, doing) = self.describe_agent(row, now);
+            let style = if picked == Some(i) {
+                SELECTED
+            } else if row.phase == agent_pane::Phase::Idle {
+                DIM
+            } else {
+                BASE
+            };
+            let texts = if two {
+                vec![head, format!("  {doing}")]
+            } else {
+                vec![format!("{head} · {doing}")]
+            };
+            for text in texts {
+                self.hits.agent_rows.push(row.who.clone());
+                lines.push(ListItem::new(text).style(style));
+            }
+        }
+        if rows.is_empty() {
+            lines.push(ListItem::new("動いているエージェントはいません").style(DIM));
+        }
         f.render_widget(List::new(lines).block(block), rect);
     }
 
@@ -2338,11 +2391,13 @@ impl Desk {
             Layout::horizontal([Constraint::Percentage(42), Constraint::Fill(1)]).areas(board);
         let [detail, compose] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).areas(right);
-        let (pane, slots) = sidebar_slots(sidebar, self.selected_box);
+        let (pane, slots) = sidebar_slots(sidebar, self.selected_box, self.agents.on);
         self.draw_agents(f, pane);
         for (i, rect) in slots.into_iter().enumerate() {
             self.hits.boxes[i] = rect;
             let selected = i == self.selected_box;
+            // The Agents pane takes the highlight, not the place in the box.
+            let lit = selected && !self.agents.on;
             // Next Actions lists its waiting questions first, as rows the
             // cursor stops on like the tasks below them.
             let asked = if i == NEXT { self.questions.len() } else { 0 };
@@ -2362,7 +2417,7 @@ impl Desk {
             let block = Block::default()
                 .borders(Borders::ALL)
                 .style(BASE)
-                .border_style(if selected { FOCUS } else { BASE })
+                .border_style(if lit { FOCUS } else { BASE })
                 .title(format!(" {} {} ", i + 1, BOXES[i]))
                 .title_bottom(Line::from(format!(" {position} of {total} ")).right_aligned());
             if sidebar_collapsed(i, self.selected_box) {
@@ -2442,7 +2497,7 @@ impl Desk {
                         format_task(item, i, &self.today)
                     ))
                     .style(
-                        if selected && focused.is_none() && row == self.selected_row {
+                        if lit && focused.is_none() && row == self.selected_row {
                             SELECTED
                         } else {
                             BASE
@@ -2608,24 +2663,59 @@ impl Desk {
             let (lines, shown) = question_lines(&q, &about, hook.as_deref(), inner.width, true);
             (q, lines, shown)
         });
+        let agent = self.picked_agent().map(|row| self.agent_detail(&row));
+        let unread = agent.as_ref().and_then(|agent| agent.unread);
+        let (title, turns) = match agent {
+            Some(agent) => (agent.title, agent.turns),
+            None if self.agents.on => ("動いているエージェントはいません".into(), Vec::new()),
+            None => (
+                title,
+                messages
+                    .iter()
+                    .map(|m| (m.role != "agent", speaker(m), m.body.clone()))
+                    .collect(),
+            ),
+        };
+        // An agent's log at its end stays there as more is said.
+        let follow = self.agents.on
+            && self.press.is_none()
+            && self.selection.is_none()
+            && self.detail_scroll >= self.detail_max;
         let text = DetailText {
             title,
-            turns: messages
-                .iter()
-                .map(|m| (m.role != "agent", speaker(m), m.body.clone()))
-                .collect(),
+            turns,
             question: asked.as_ref().map(|(_, lines, _)| lines.clone()),
         };
         // Only the draft on screen can be approved (the popup sets its own).
         self.shown_draft = asked.as_ref().and_then(|(_, _, shown)| shown.clone());
         let paragraph = text.paragraph(inner.width, &mut render::Links::default());
+        // The row of the log an unread reply starts on.
+        let unread = unread.map(|(item, message, turn)| {
+            let before = DetailText {
+                title: text.title.clone(),
+                turns: text.turns[..turn].to_vec(),
+                question: None,
+            };
+            let rows = before
+                .paragraph(inner.width, &mut render::Links::default())
+                .line_count(inner.width.max(1));
+            ((item, message), rows + 1)
+        });
         self.hits.detail_text = text;
         let lines = paragraph.line_count(inner.width.max(1));
         self.detail_page = (inner.height / 2).max(1);
         self.detail_max = lines
             .saturating_sub(usize::from(inner.height))
             .min(u16::MAX as usize) as u16;
-        self.detail_scroll = self.detail_scroll.min(self.detail_max);
+        self.detail_scroll = if follow {
+            self.detail_max
+        } else {
+            self.detail_scroll.min(self.detail_max)
+        };
+        let top = usize::from(self.detail_scroll);
+        self.agents.seen = unread
+            .filter(|(_, row)| (top..top + usize::from(inner.height)).contains(row))
+            .map(|(reply, _)| reply);
         let mut block = Block::bordered().title(" Details ");
         // Width the question's own footer takes from the bottom border.
         let mut taken = 0;
@@ -2705,13 +2795,14 @@ impl Desk {
             );
         }
         let (reply, active) = match &self.mode {
-            Mode::Compose(_, draft) => {
+            Mode::Compose(_, draft) | Mode::Tell(_, draft) => {
                 let inner = Block::bordered().inner(compose);
                 let (lines, (x, y)) = draft.view(inner.width, inner.height);
                 f.set_cursor_position((inner.x + x, inner.y + y));
                 self.hits.field = Some(inner);
                 (Text::from(lines), true)
             }
+            _ if self.agents.on => (self.agent_reply_hint().0.into(), false),
             _ if self.focused().is_some() => (
                 "問いには y・n・o で答えます（Enter: 選択肢の画面）".into(),
                 false,
@@ -2727,6 +2818,10 @@ impl Desk {
             " エージェントへ（デモ） ".to_owned()
         } else if self.agent_config.is_some() {
             " エージェントへ（ローカルキュー） ".to_owned()
+        } else if let Mode::Tell(who, _) = &self.mode {
+            format!(" エージェントへ（{}宛て） ", agent_desk::agent_name(who))
+        } else if let (None, Some(to)) = (target, self.agent_reply_hint().1) {
+            format!(" エージェントへ（{to}宛て） ")
         } else if let Some(item) = target {
             // Without --agent-config the orchestrator forwards it at once.
             format!(" エージェントへ（{}宛て） ", recipient(item))
@@ -2745,7 +2840,7 @@ impl Desk {
             compose,
         );
         let line = match &self.mode {
-            Mode::Compose(_, _) => Line::from(
+            Mode::Compose(..) | Mode::Tell(..) => Line::from(
                 "Enter: 確定   Ctrl+J / Shift+Enter: 改行   Ctrl+B/F/A/E: 移動   Esc: 取消",
             ),
             Mode::Filter(query) => {
@@ -2762,11 +2857,14 @@ impl Desk {
             _ if self.focused().is_some() => Line::from(
                 "y 承認・推奨  n×2 見送る  o 文で答える  Enter 選択肢  Space 読む  j/k rows  ? help",
             ),
+            _ if self.agents.on => Line::from(
+                "j/k エージェント  Enter 書く  g 項目を開く  Ctrl+D/U 読む  Esc 戻る  ? help",
+            ),
             _ if !self.query.is_empty() => Line::from(format!(
                 "Filter: {}   / edit   Esc clear   ? help",
                 self.query
             )),
-            _ => Line::from("1-6 box  j/k rows  c add  e body  / filter  ? help  q quit"),
+            _ => Line::from("0 agents  1-6 box  j/k rows  c add  e body  / filter  ? help  q quit"),
         };
         f.render_widget(
             Paragraph::new(vec![
@@ -2777,9 +2875,9 @@ impl Desk {
             footer,
         );
         match &self.mode {
-            Mode::Desk | Mode::Filter(_) | Mode::Compose(..) => {}
+            Mode::Desk | Mode::Filter(_) | Mode::Compose(..) | Mode::Tell(..) => {}
             Mode::Help => {
-                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  0: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\n?: help   q: close this panel or quit".into(), 13));
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\n0: agents  j/k: pick  Enter: write  g: its item  Esc: back\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  X: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\n?: help   q: close this panel or quit".into(), 17));
             }
             Mode::Add(draft) => {
                 let (rect, field) = editor_popup(
@@ -2924,7 +3022,7 @@ impl Desk {
                             .unwrap_or_default()
                     ));
                 }
-                text.push_str("\n\nj/k: 選ぶ　Esc / 0: 戻る（読むだけ。reopen は CLI）");
+                text.push_str("\n\nj/k: 選ぶ　Esc / X: 戻る（読むだけ。reopen は CLI）");
                 {
                     self.hits.popup = Some(popup(f, area, "済んだ項目", text, 24));
                 }
@@ -3522,9 +3620,9 @@ fn sidebar_collapsed(index: usize, selected: usize) -> bool {
 }
 
 /// The Agents pane on top, then one slot per box. Waiting For and the Agents
-/// pane each take half the height of an open box; a collapsed box keeps
-/// only its border.
-fn sidebar_slots(sidebar: Rect, selected: usize) -> (Rect, [Rect; BOXES.len()]) {
+/// pane each take half the height of an open box (the pane a whole one while
+/// it has the focus, `agents`); a collapsed box keeps only its border.
+fn sidebar_slots(sidebar: Rect, selected: usize, agents: bool) -> (Rect, [Rect; BOXES.len()]) {
     let collapsed = (0..BOXES.len())
         .filter(|&i| sidebar_collapsed(i, selected))
         .count() as u16;
@@ -3532,7 +3630,7 @@ fn sidebar_slots(sidebar: Rect, selected: usize) -> (Rect, [Rect; BOXES.len()]) 
     let room = sidebar.height - collapsed * header_height;
     // Weights in half boxes: the pane first, then the boxes in order.
     let weight = |slot: usize| match slot {
-        0 => 1,
+        0 => 1 + u16::from(agents),
         _ if sidebar_collapsed(slot - 1, selected) => 0,
         _ if slot - 1 == WAITING => 1,
         _ => 2,
@@ -4040,7 +4138,7 @@ mod tests {
     use planning::PlanField;
     use ratatui::{Terminal, backend::TestBackend};
 
-    fn press(desk: &mut Desk, c: char) -> bool {
+    pub(super) fn press(desk: &mut Desk, c: char) -> bool {
         desk.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
     }
 
@@ -4301,7 +4399,7 @@ mod tests {
 
         let read = |desk: &mut Desk, i: usize| {
             let frame = view(desk, 100, 40);
-            let rect = sidebar_slots(Rect::new(0, 0, 42, 38), desk.selected_box).1[i];
+            let rect = sidebar_slots(Rect::new(0, 0, 42, 38), desk.selected_box, false).1[i];
             let line = |y| frame[y as usize].chars().take(42).collect::<String>();
             // The counter must be flush right on the bottom border.
             assert!(line(rect.bottom() - 1).ends_with(" ┘"));
@@ -5102,7 +5200,7 @@ mod tests {
         );
         assert!(!desk.entries[NEXT].iter().any(|i| i.id == item.id));
 
-        desk.key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        desk.key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
         let Mode::Closed(items, _) = &desk.mode else {
             panic!("no done view");
         };
@@ -5121,7 +5219,7 @@ mod tests {
 
     /// The screen as a terminal shows it: the cell a wide character covers is
     /// left out, so Japanese reads without gaps.
-    fn view_text(desk: &mut Desk, width: u16, height: u16) -> Vec<String> {
+    pub(super) fn view_text(desk: &mut Desk, width: u16, height: u16) -> Vec<String> {
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|frame| desk.draw(frame)).unwrap();
         let b = term.backend().buffer();
@@ -5628,8 +5726,7 @@ mod tests {
             .unwrap();
         desk.reload().unwrap();
         desk.select(INBOX);
-        let screen = view(&mut desk, 120, 30);
-        tap(&mut desk, locate(&screen, "Synthetic talk"));
+        desk.focus_item(item.id);
         let screen = view(&mut desk, 120, 30);
         copied();
         let detail = Block::bordered().inner(desk.hits.detail);
@@ -5748,7 +5845,7 @@ mod tests {
             desk.store.done(done.id, done.revision, "user").unwrap();
         }
         desk.reload().unwrap();
-        press(&mut desk, '0');
+        press(&mut desk, 'X');
         let screen = view(&mut desk, 120, 30);
         click(&mut desk, locate(&screen, "Synthetic done 1"));
         let Mode::Closed(items, row) = &desk.mode else {
@@ -6214,8 +6311,12 @@ mod tests {
         );
         assert!(!text.contains("窓口"), "{text}");
 
-        // A click on the worker's row selects its item.
+        // A click on the worker's row picks it, a second one opens its item.
         desk.select(INBOX);
+        let screen = view(&mut desk, 160, 40);
+        click(&mut desk, locate(&screen, "impl-synthetic"));
+        assert!(desk.picked_agent().is_some_and(|r| r.item == Some(item.id)));
+        assert!(desk.picked().is_none());
         let screen = view(&mut desk, 160, 40);
         click(&mut desk, locate(&screen, "impl-synthetic"));
         assert_eq!(desk.selected_box, WAITING);
