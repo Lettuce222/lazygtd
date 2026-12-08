@@ -8,7 +8,9 @@
 //!   (to open the links inside it on a click, say).
 //! - `file://` text: the editor (`$LAZYGTD_EDITOR`, `$EDITOR`, or `nvim`),
 //!   at the line of a `#L<n>` fragment when it is vi-like.
-//! - `file://` folders and files that are not text: the OS opener.
+//! - `file://` folders and files that are not text: the OS opener. Windows has
+//!   no execute bit, so there only well-known documents are opened and other
+//!   files are shown in their folder.
 //!
 //! Inside tmux, a viewer runs in a `display-popup` and the TUI stays on
 //! screen; otherwise the TUI steps aside while the viewer runs.
@@ -180,8 +182,11 @@ fn plan_with(url: &str, env: &Env) -> Result<Plan, String> {
         .map(|n| n.bytes().take_while(u8::is_ascii_digit).count())
         .filter(|&n| n > 0)
         .map(|n| &fragment[1..=n]);
-    let path =
-        PathBuf::from(percent_decode(rest).ok_or_else(|| format!("読めない URL です: {url}"))?);
+    let path = percent_decode(rest).ok_or_else(|| format!("読めない URL です: {url}"))?;
+    #[cfg(windows)]
+    let path = windows_path(&path)
+        .ok_or_else(|| format!("ドライブのパスでない file URL は開けません: {url}"))?;
+    let path = PathBuf::from(path);
     let meta =
         fs::metadata(&path).map_err(|_| format!("ファイルがありません: {}", path.display()))?;
     let dir = path.parent().unwrap_or(&path).to_owned();
@@ -198,6 +203,10 @@ fn plan_with(url: &str, env: &Env) -> Result<Plan, String> {
                 "実行できるファイルは開きません: {}",
                 path.display()
             ));
+        }
+        #[cfg(windows)]
+        if !document(&path) {
+            return Ok(Plan::Background(reveal(&path, &env.home)));
         }
         return Ok(Plan::Background(system_open(path.as_os_str(), &env.home)));
     }
@@ -282,6 +291,28 @@ fn percent_decode(s: &str) -> Option<String> {
     (!out.contains('\0')).then_some(out)
 }
 
+/// The path of a Windows file URL: `/C:/a/b` is `C:\a\b`. `None` without a
+/// drive, so that `//host/share` never reaches another host.
+#[cfg(any(windows, test))]
+fn windows_path(path: &str) -> Option<String> {
+    let path = path.strip_prefix('/')?;
+    let [drive, b':', b'/' | b'\\', ..] = path.as_bytes() else {
+        return None;
+    };
+    drive.is_ascii_alphabetic().then(|| path.replace('/', "\\"))
+}
+
+/// Whether the name is of a type that Explorer shows rather than runs.
+#[cfg(any(windows, test))]
+fn document(path: &Path) -> bool {
+    const TYPES: [&str; 12] = [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "pdf", "docx", "xlsx", "pptx", "mp4", "zip",
+    ];
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| TYPES.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+}
+
 /// Whether the file reads as UTF-8 text without NUL bytes. Empty is text.
 fn text(path: &Path) -> bool {
     let mut head = Vec::new();
@@ -359,7 +390,32 @@ mod tests {
     }
 
     fn file_url(path: &Path) -> String {
-        format!("file://{}", path.display()).replace(' ', "%20")
+        let path = path.to_str().unwrap().replace(' ', "%20");
+        if cfg!(windows) {
+            format!("file:///{}", path.replace('\\', "/"))
+        } else {
+            format!("file://{path}")
+        }
+    }
+
+    #[test]
+    fn a_windows_file_url_names_a_path_on_a_drive() {
+        assert_eq!(
+            windows_path("/C:/a b/c.md").as_deref(),
+            Some(r"C:\a b\c.md")
+        );
+        assert_eq!(windows_path("/d:/").as_deref(), Some(r"d:\"));
+        for other in ["//host/share/a", "/a/b", "/C:a", "/C:", "/", "/é:/a"] {
+            assert_eq!(windows_path(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn programs_are_not_documents_on_windows() {
+        assert!(document(Path::new("a.PNG")));
+        for program in ["a.exe", "a.png.lnk", "a.exe.", "a.exe ", "a"] {
+            assert!(!document(Path::new(program)), "{program}");
+        }
     }
 
     #[test]
@@ -503,6 +559,17 @@ mod tests {
             fs::write(&program, [0x7f, b'E', b'L', b'F', 0]).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(plan_with(&file_url(&program), &env(false, true)).is_err());
+        }
+
+        #[cfg(windows)]
+        {
+            let program = dir.path().join("run.exe");
+            fs::write(&program, [b'M', b'Z', 0]).unwrap();
+            assert_eq!(
+                plan_with(&file_url(&program), &env(false, true)),
+                Ok(Plan::Background(reveal(&program, Path::new("/")))),
+                "a program is not launched"
+            );
         }
 
         assert!(plan_with(&file_url(&dir.path().join("missing")), &env(false, true)).is_err());
