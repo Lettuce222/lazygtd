@@ -17,7 +17,10 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::store::Item;
+use crate::{
+    agent_log::{Log, Stamp},
+    store::Item,
+};
 
 /// The session name of the orchestrator, the user's single point of contact.
 pub const ORCHESTRATOR: &str = "orchestrator";
@@ -50,6 +53,8 @@ fn valid_name(name: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
     pub name: String,
+    /// The session's native id, which names its task list and transcript.
+    pub id: Option<String>,
     /// The process is alive (the list gives it a pid).
     pub running: bool,
     /// It is in the middle of a turn, not waiting for a message.
@@ -60,6 +65,8 @@ pub struct Session {
     pub goal: Option<String>,
     pub done: usize,
     pub total: usize,
+    /// Its whole task list, for Details.
+    pub progress: Option<crate::progress::Progress>,
 }
 
 /// One row of `claude agents --json`. Unknown fields are ignored.
@@ -121,8 +128,8 @@ impl Watch {
         let out = run(&mut cmd).map_err(|e| e.to_string())?;
         let mut sessions = parse(&out)?;
         if let Some(home) = &self.home {
-            for (session, id) in &mut sessions {
-                if let Some(id) = id.as_deref()
+            for session in &mut sessions {
+                if let Some(id) = session.id.as_deref()
                     && session.running
                     && let Some(progress) = crate::progress::read(home, id)
                 {
@@ -138,31 +145,45 @@ impl Watch {
                         .iter()
                         .find(|s| s.status == "in_progress")
                         .map(|s| s.subject.clone());
+                    session.progress = Some(progress);
                 }
             }
         }
-        Ok(sessions.into_iter().map(|(session, _)| session).collect())
+        Ok(sessions)
+    }
+
+    /// What the session said, or `None` when it has not changed since
+    /// `known`. Reads the disk; call it off the screen's thread.
+    pub fn log(&self, id: &str, name: &str, known: Stamp) -> Result<Option<Log>, String> {
+        let home = self.home.as_deref().ok_or("~/.claude が分かりません")?;
+        crate::agent_log::read(home, id, name, known)
     }
 }
 
-/// Sessions with their native ids, from the CLI's JSON.
-fn parse(json: &[u8]) -> Result<Vec<(Session, Option<String>)>, String> {
+/// The sessions in the CLI's JSON, one per name: sessions that stopped stay
+/// listed, so the running one wins, else the one listed last.
+fn parse(json: &[u8]) -> Result<Vec<Session>, String> {
     let listed: Vec<Listed> =
         serde_json::from_slice(json).map_err(|e| format!("could not read the list: {e}"))?;
-    Ok(listed
-        .into_iter()
-        .filter_map(|l| {
-            let name = l.name.filter(|n| valid_name(n))?;
-            let session = Session {
-                name,
-                running: l.pid.is_some(),
-                busy: l.pid.is_some() && l.status.as_deref() == Some("busy"),
-                ..Session::default()
-            };
-            let id = l.session_id.filter(|id| crate::sessions::valid_id(id));
-            Some((session, id))
-        })
-        .collect())
+    let mut sessions: Vec<Session> = Vec::new();
+    for l in listed {
+        let Some(name) = l.name.filter(|n| valid_name(n)) else {
+            continue;
+        };
+        let session = Session {
+            name,
+            id: l.session_id.filter(|id| crate::sessions::valid_id(id)),
+            running: l.pid.is_some(),
+            busy: l.pid.is_some() && l.status.as_deref() == Some("busy"),
+            ..Session::default()
+        };
+        match sessions.iter_mut().find(|s| s.name == session.name) {
+            Some(known) if known.running && !session.running => {}
+            Some(known) => *known = session,
+            None => sessions.push(session),
+        }
+    }
+    Ok(sessions)
 }
 
 /// Run a listing command with a short deadline and a size limit.
@@ -475,13 +496,16 @@ mod tests {
         assert_eq!(
             parsed,
             [
-                (
-                    session(ORCHESTRATOR, true, true),
-                    Some("01892af6-8270-7ced-86c1-929b50dadcb5".into())
-                ),
-                (session("impl-a", false, false), None),
+                Session {
+                    id: Some("01892af6-8270-7ced-86c1-929b50dadcb5".into()),
+                    ..session(ORCHESTRATOR, true, true)
+                },
+                session("impl-a", false, false),
             ]
         );
+        // A stopped session of the same name does not hide the running one.
+        let twice = br#"[{"name": "a"}, {"name": "a", "pid": 1}, {"name": "a"}]"#;
+        assert_eq!(parse(twice).unwrap(), [session("a", true, false)]);
         assert!(parse(b"not json").is_err());
     }
 
@@ -514,9 +538,12 @@ mod tests {
             executable: exe.clone(),
             home: Some(root.path().join("home")),
         };
+        let mut sessions = watch.poll().unwrap();
+        assert_eq!(sessions[0].progress.take().unwrap().steps.len(), 3);
         assert_eq!(
-            watch.poll().unwrap(),
+            sessions,
             [Session {
+                id: Some(id.into()),
                 step: Some("Step 2".into()),
                 done: 1,
                 total: 3,
