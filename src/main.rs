@@ -12,11 +12,13 @@ mod clipboard;
 mod db_file;
 mod dispatcher;
 mod draft;
+mod float_term;
 mod links;
 mod local_files;
 mod planning;
 mod pr_watch;
 mod progress;
+mod pty;
 mod questions;
 mod render;
 mod review_agent;
@@ -146,8 +148,14 @@ enum Mode {
     Artifacts,
     /// Done and archived items, newest first, read-only.
     Closed(Vec<Item>, usize),
+    /// The code in Details, to pick one for the floating terminal.
+    Commands(Vec<String>, usize),
+    /// The floating terminal (`Desk::terminal`) has the keys.
+    Terminal,
 }
 
+/// How long the TUI waits for input before it looks around and redraws.
+const REDRAW: Duration = Duration::from_millis(250);
 /// How often the TUI checks background sessions.
 const BACKGROUND_POLL: Duration = Duration::from_secs(10);
 /// How often the Agents pane reads the agent CLI's session list.
@@ -195,9 +203,29 @@ struct DetailText {
     turns: Vec<(bool, String, String)>,
     /// A focused question, drawn instead of an item: lines as they are.
     question: Option<Vec<Line<'static>>>,
+    /// The explanation in that question, for the code in it.
+    question_body: String,
 }
 
 impl DetailText {
+    /// The code Details shows, once each: the latest message first, and
+    /// from its top within a message.
+    fn codes(&self) -> Vec<String> {
+        let texts: Vec<&str> = if self.question.is_some() {
+            vec![&self.question_body]
+        } else {
+            let turns = self.turns.iter().rev().map(|(_, _, body)| body.as_str());
+            turns.chain([self.title.as_str()]).collect()
+        };
+        let mut codes: Vec<String> = Vec::new();
+        for code in texts.into_iter().flat_map(render::codes) {
+            if !code.trim().is_empty() && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        codes
+    }
+
     fn paragraph(&self, width: u16, links: &mut render::Links) -> Paragraph<'static> {
         if let Some(lines) = &self.question {
             return Paragraph::new(lines.clone())
@@ -392,6 +420,10 @@ struct Desk {
     pinned: Option<i64>,
     /// `0`: the Agents pane has the focus instead of a box.
     agents: agent_desk::AgentFocus,
+    /// The floating terminal, while it is open.
+    terminal: Option<float_term::Terminal>,
+    /// The whole screen as of the last frame.
+    screen_area: Rect,
     mode: Mode,
 }
 
@@ -458,6 +490,8 @@ impl Desk {
             agent_polled: None,
             pinned: None,
             agents: Default::default(),
+            terminal: None,
+            screen_area: Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT),
             mode: Mode::Desk,
         };
         desk.reload()?;
@@ -804,6 +838,9 @@ impl Desk {
     /// Details or the question on top, and moves the selection in a list.
     /// Hits come from the last frame drawn.
     fn mouse(&mut self, event: MouseEvent) {
+        if self.terminal.is_some() {
+            return self.terminal_mouse(event);
+        }
         let at = Position::new(event.column, event.row);
         let down = match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -956,6 +993,13 @@ impl Desk {
                     row.saturating_sub(1)
                 }
             }
+            Mode::Commands(codes, row) => {
+                *row = if down {
+                    (*row + 1).min(codes.len().saturating_sub(1))
+                } else {
+                    row.saturating_sub(1)
+                }
+            }
             Mode::Steps(id, row) => {
                 let count = self.store.steps(*id).map_or(0, |steps| steps.len());
                 *row = if down {
@@ -1101,6 +1145,12 @@ impl Desk {
                     *row = from + line;
                 }
             }
+            Mode::Commands(codes, row) => {
+                let (from, lines) = float_term::command_lines(codes, *row);
+                if let Some(line) = wrapped_line(&lines, inner.width, dy) {
+                    *row = from + line;
+                }
+            }
             Mode::Steps(id, row) => {
                 let steps = self.store.steps(*id).unwrap_or_default();
                 let (from, lines) = step_lines(&steps, *row);
@@ -1122,6 +1172,10 @@ impl Desk {
 
     // Returns true only when the event should terminate the preview.
     fn key(&mut self, key: KeyEvent) -> bool {
+        if self.terminal.is_some() {
+            self.terminal_key(key);
+            return false;
+        }
         if key.kind != KeyEventKind::Press
             && !(key.kind == KeyEventKind::Repeat
                 && matches!(
@@ -1259,6 +1313,17 @@ impl Desk {
                 KeyCode::Char('k') | KeyCode::Up => *row = row.saturating_sub(1),
                 _ => {}
             },
+            Mode::Commands(codes, row) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | '$') => self.mode = Mode::Desk,
+                KeyCode::Char('j') | KeyCode::Down if *row + 1 < codes.len() => *row += 1,
+                KeyCode::Char('k') | KeyCode::Up => *row = row.saturating_sub(1),
+                KeyCode::Enter => {
+                    let code = codes.swap_remove(*row);
+                    self.open_terminal(Some(&code));
+                }
+                _ => {}
+            },
+            Mode::Terminal => self.mode = Mode::Desk,
             Mode::Help => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | '?')) {
                     self.mode = Mode::Desk;
@@ -1700,6 +1765,8 @@ impl Desk {
                     }
                 }
                 KeyCode::Char('0') => self.focus_agents(),
+                KeyCode::Char('T') => self.open_terminal(None),
+                KeyCode::Char('$') => self.pick_command(),
                 KeyCode::Char('X') => match self.store.list_all() {
                     Ok(items) => {
                         let closed = items
@@ -1789,6 +1856,9 @@ impl Desk {
     }
 
     fn paste(&mut self, input: &str) {
+        if self.terminal.is_some() {
+            return self.terminal_paste(input);
+        }
         if let Some((draft, limit, multiline)) = self.draft_mut() {
             draft.paste(input, limit, multiline);
         }
@@ -2374,11 +2444,14 @@ impl Desk {
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.hits = Hits::default();
+        self.screen_area = area;
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             f.render_widget(
-                Paragraph::new(
-                    "lazygtd needs 66 columns and 27 rows. Resize to continue; Ctrl+C quits.",
-                )
+                Paragraph::new(if self.terminal.is_some() {
+                    "lazygtd needs 66 columns and 27 rows. Resize to go on in the terminal."
+                } else {
+                    "lazygtd needs 66 columns and 27 rows. Resize to continue; Ctrl+C quits."
+                })
                 .wrap(Wrap { trim: true }),
                 area,
             );
@@ -2685,6 +2758,9 @@ impl Desk {
             title,
             turns,
             question: asked.as_ref().map(|(_, lines, _)| lines.clone()),
+            question_body: asked
+                .as_ref()
+                .map_or_else(String::new, |(q, _, _)| q.body.clone()),
         };
         // Only the draft on screen can be approved (the popup sets its own).
         self.shown_draft = asked.as_ref().and_then(|(_, _, shown)| shown.clone());
@@ -2694,7 +2770,7 @@ impl Desk {
             let before = DetailText {
                 title: text.title.clone(),
                 turns: text.turns[..turn].to_vec(),
-                question: None,
+                ..Default::default()
             };
             let rows = before
                 .paragraph(inner.width, &mut render::Links::default())
@@ -2864,7 +2940,9 @@ impl Desk {
                 "Filter: {}   / edit   Esc clear   ? help",
                 self.query
             )),
-            _ => Line::from("0 agents  1-6 box  j/k rows  c add  e body  / filter  ? help  q quit"),
+            _ => {
+                Line::from("0 agents  1-6 box  j/k rows  c add  T 端末  $ コマンド  ? help  q quit")
+            }
         };
         f.render_widget(
             Paragraph::new(vec![
@@ -2876,8 +2954,24 @@ impl Desk {
         );
         match &self.mode {
             Mode::Desk | Mode::Filter(_) | Mode::Compose(..) | Mode::Tell(..) => {}
+            Mode::Terminal => self.draw_terminal(f),
+            Mode::Commands(codes, row) => {
+                let mut text = float_term::command_lines(codes, *row).1.join("\n");
+                let code = codes.get(*row).map_or("", String::as_str);
+                let shown: Vec<_> = code.lines().take(8).map(render::reveal).collect();
+                let more = if code.lines().count() > 8 {
+                    "\n…"
+                } else {
+                    ""
+                };
+                text.push_str(&format!(
+                    "\n\nj/k: 選ぶ　Enter: 端末の入力欄に入れる（実行しない）　Esc: 戻る\n\n{}{more}",
+                    shown.join("\n").replace('\t', "    ")
+                ));
+                self.hits.popup = Some(popup(f, area, "端末で使うコマンド", text, 24));
+            }
             Mode::Help => {
-                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\n0: agents  j/k: pick  Enter: write  g: its item  Esc: back\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  X: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\n?: help   q: close this panel or quit".into(), 17));
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\n0: agents  j/k: pick  Enter: write  g: its item  Esc: back\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  X: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\nT: terminal  $: code from Details on its command line\n   (in it, Ctrl+Q: close)\n?: help   q: close this panel or quit".into(), 19));
             }
             Mode::Add(draft) => {
                 let (rect, field) = editor_popup(
@@ -4005,6 +4099,23 @@ fn aside<T>(
     Ok(result)
 }
 
+/// Waits for input while the floating terminal is open, up to the next
+/// redraw. False when its screen changed first, or nothing happened.
+fn wait_beside_terminal(desk: &mut Desk) -> io::Result<bool> {
+    let start = Instant::now();
+    while start.elapsed() < REDRAW {
+        // Short at first, for the echo of a key or more of the same output.
+        let quick = start.elapsed() < Duration::from_millis(60);
+        if event::poll(Duration::from_millis(if quick { 4 } else { 20 }))? {
+            return Ok(true);
+        }
+        if desk.pump_terminal(Instant::now()) {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 fn tui(
     store: Box<dyn Store>,
     demo: bool,
@@ -4027,6 +4138,7 @@ fn tui(
         hook(info);
     }));
     let mut mouse = false;
+    let mut ticked = Instant::now();
     let result = (|| {
         loop {
             if desk.mouse != mouse {
@@ -4035,7 +4147,13 @@ fn tui(
                     desk.status = "この端末ではマウスを使えません".into();
                 }
             }
-            desk.tick(Instant::now());
+            // The floating terminal redraws as it prints; the desk behind it
+            // keeps its own pace.
+            if desk.terminal.is_none() || ticked.elapsed() >= REDRAW {
+                ticked = Instant::now();
+                desk.tick(ticked);
+            }
+            desk.pump_terminal(Instant::now());
             terminal.draw(|f| desk.draw(f))?;
             if terminal
                 .size()
@@ -4043,7 +4161,11 @@ fn tui(
             {
                 desk.observe_read(Instant::now());
             }
-            if !event::poll(Duration::from_millis(250))? {
+            if desk.terminal.is_some() {
+                if !wait_beside_terminal(&mut desk)? {
+                    continue;
+                }
+            } else if !event::poll(REDRAW)? {
                 if !demo
                     && matches!(desk.mode, Mode::Desk)
                     && let Err(e) = desk.reload()
@@ -4083,7 +4205,7 @@ fn tui(
                 // Do not accidentally send or edit a hidden draft on a tiny terminal.
                 let quit =
                     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-                if (!large_enough && quit && desk.outgoing.is_none())
+                if (!large_enough && quit && desk.outgoing.is_none() && desk.terminal.is_none())
                     || (large_enough && desk.key(key))
                 {
                     return Ok(());

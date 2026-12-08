@@ -129,6 +129,21 @@ check; `lazygtd update` switches it back to the newest release.
   of a Python script; Markdown then opens with `python3 SCRIPT --editor EDITOR
   -- LEAF FILE`. Without the variable, the script or `python3` (and on
   Windows), leaf runs directly as above.
+  `T` opens your shell (`$SHELL`) in a frame over the desk, in the directory
+  lazygtd was started from, for a command you only want to see the result of.
+  It is a real terminal inside: colours, Japanese, Ctrl+C, full-screen
+  programs and their mouse. Ctrl+Q closes it, and so does leaving the shell.
+  If something still runs there, in the background too, Ctrl+Q names it and
+  asks; Ctrl+Q again or `y` ends it (SIGHUP, then SIGKILL), any other key goes
+  back. Shift+PgUp/PgDn and the wheel read earlier output, and a drag copies it.
+  `$` opens it with code from Details (or from the explanation in a focused
+  question) on the command line; with several pieces, pick one first, the
+  latest message's on top. Nothing runs until you press Enter: the code goes
+  in as one bracketed paste, and only once the shell itself asked for those
+  and reads keys one by one, so its newlines do not run it. Otherwise (the
+  bash 3.2 of macOS, a shell not ready within 8 seconds, code with control or
+  invisible characters) it is copied to the clipboard instead. It works the
+  same inside and outside tmux; not on Windows.
   See the [Japanese demo walkthrough](docs/spec-progress.md).
 
 ```text
