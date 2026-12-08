@@ -307,4 +307,34 @@ mod tests {
         assert!(check_digest(&checksums, asset, b"tampered").is_err());
         assert!(check_digest(&checksums.repeat(2), asset, archive).is_err());
     }
+
+    /// The fixtures hold synthetic entries written with the same Python calls
+    /// as `.github/scripts/package.py`; the checksums come from `shasum`.
+    #[test]
+    fn verifies_and_unpacks_archives_in_the_release_format() {
+        const SUMS: &str = "\
+8a4f72dbde383e6308dbaf98053d350c4b72133902ea09c33848b095ab734f8c  lazygtd-v0.1.0-preview.9-linux-x86_64.tar.gz
+97f55c9a6179e6484883d9c9f7a2b4800185a92dbb72d5a2c6c8d3a10c2f9fee  lazygtd-v0.1.0-preview.9-windows-x86_64.zip
+";
+        let tar: &[u8] = include_bytes!("../tests/fixtures/release/unix.tar.gz");
+        let zip: &[u8] = include_bytes!("../tests/fixtures/release/windows.zip");
+        for (asset, archive, windows) in [
+            ("lazygtd-v0.1.0-preview.9-linux-x86_64.tar.gz", tar, false),
+            ("lazygtd-v0.1.0-preview.9-windows-x86_64.zip", zip, true),
+        ] {
+            check_digest(SUMS, asset, archive).unwrap();
+            let mut tampered = archive.to_vec();
+            tampered[0] ^= 1;
+            assert!(check_digest(SUMS, asset, &tampered).is_err());
+            let broken = format!("{}  {asset}\n", "0".repeat(64));
+            assert!(check_digest(&broken, asset, archive).is_err());
+
+            let mut output = tempfile::NamedTempFile::new().unwrap();
+            unpack_binary(archive, windows, output.as_file_mut()).unwrap();
+            assert_eq!(
+                fs::read(output.path()).unwrap(),
+                b"synthetic lazygtd executable\n".repeat(64)
+            );
+        }
+    }
 }
