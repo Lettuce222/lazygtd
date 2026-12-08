@@ -114,6 +114,13 @@ pub fn available() -> Result<Option<Version>> {
     Ok((latest > Version::parse(VERSION)?).then_some(latest))
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn check_digest(sums: &str, asset: &str, archive: &[u8]) -> Result<()> {
     let mut entries = sums.lines().filter_map(|line| {
         let (digest, name) = line.split_once(char::is_whitespace)?;
@@ -123,7 +130,7 @@ fn check_digest(sums: &str, asset: &str, archive: &[u8]) -> Result<()> {
     if entries.next().is_some() {
         return Err("duplicate checksums for release archive".into());
     }
-    if !expected.eq_ignore_ascii_case(&format!("{:x}", Sha256::digest(archive))) {
+    if !expected.eq_ignore_ascii_case(&sha256_hex(archive)) {
         return Err("checksum mismatch for release archive".into());
     }
     Ok(())
@@ -140,7 +147,8 @@ fn copy_binary(input: impl Read, output: &mut fs::File) -> Result<()> {
 fn unpack_binary(archive: &[u8], windows: bool, output: &mut fs::File) -> Result<()> {
     if windows {
         let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
-        let mut files = (0..zip.len()).filter(|&i| zip.name_for_index(i) == Some("lazygtd.exe"));
+        let mut files = (0..zip.len())
+            .filter(|&i| matches!(zip.name_for_index(i), Some(Ok(name)) if name == "lazygtd.exe"));
         let index = files.next().ok_or("release executable missing from ZIP")?;
         let unique = files.next().is_none();
         let entry = zip.by_index(index)?;
@@ -294,7 +302,7 @@ mod tests {
     fn rejects_tampered_or_ambiguous_downloads() {
         let asset = "lazygtd-v0.1.0-preview.9-linux-x86_64.tar.gz";
         let archive = b"release archive";
-        let checksums = format!("{:x}  {asset}\n", Sha256::digest(archive));
+        let checksums = format!("{}  {asset}\n", sha256_hex(archive));
         assert!(check_digest(&checksums, asset, archive).is_ok());
         assert!(check_digest(&checksums, asset, b"tampered").is_err());
         assert!(check_digest(&checksums.repeat(2), asset, archive).is_err());
