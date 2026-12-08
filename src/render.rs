@@ -32,12 +32,15 @@ pub(crate) enum Target {
 #[derive(Default)]
 pub(crate) struct Links {
     tagged: Option<Vec<Target>>,
+    /// The text of every piece of code drawn, when asked for.
+    codes: Option<Vec<String>>,
 }
 
 impl Links {
     pub(crate) fn tagging() -> Self {
         Links {
             tagged: Some(Vec::new()),
+            codes: None,
         }
     }
 
@@ -68,12 +71,25 @@ impl Links {
 
     /// How code reading `text` is drawn on top of `base`.
     fn code(&mut self, text: &str, base: Style) -> Style {
+        if let Some(codes) = &mut self.codes {
+            codes.push(text.to_owned());
+        }
         let style = base.patch(CODE);
         match self.tag(Target::Code(text.to_owned())) {
             Some(tag) => style.fg(tag),
             None => style,
         }
     }
+}
+
+/// The code in `source`, inline spans and whole blocks, from its top.
+pub(crate) fn codes(source: &str) -> Vec<String> {
+    let mut links = Links {
+        tagged: None,
+        codes: Some(Vec::new()),
+    };
+    markdown_links(source, 80, &mut links);
+    links.codes.unwrap_or_default()
 }
 
 /// `markdown`, with links drawn as `links` says.
@@ -686,7 +702,7 @@ fn render_table(
 /// Whether a character could make shown text differ from what it is: control
 /// characters, format characters (zero-width, bidirectional overrides,
 /// joiners), variation selectors, tags, and spaces other than U+0020.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(
             u32::from(c),

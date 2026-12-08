@@ -23,6 +23,10 @@ tar = "0.4"
 tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+vt100 = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 self-replace = "1.5"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "pty", "termios"] }
