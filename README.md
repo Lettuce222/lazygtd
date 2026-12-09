@@ -86,10 +86,16 @@ replace a running process this way, only says that the new version is there.
   Finished items are available from the CLI, not shown in active TUI boxes.
   `Enter` focuses the instruction/reply box, `p` manages project steps, `t`
   edits planning fields, `!` opens questions, and `o` shows artifacts.
-  Waiting questions sit at the top of Next Actions, one highlighted row each,
-  with their kind and the item they are about (`◆ 承認の問い: #12 題名「問い」`).
-  `j`/`k` stop on them like on tasks, and Next Actions opens on the first one.
-  Details then shows the whole question, and it is answered in place:
+  A question asked on an item shows in that item's row, not as a row of its
+  own: the item comes into Next Actions (even while the agent has the turn
+  or it sits under Waiting For, where it keeps the same mark), goes to the
+  top, and is drawn in the question colour with its kind in front
+  (`◆ 承認の問い · 題名`, or `◆ 問い 2 件 · 題名`). `j`/`k` stop on each of
+  its questions in turn, and Details shows the question above the item's
+  body and conversation. Questions with no item (or whose item Next Actions
+  does not list) sit at the top as rows of their own
+  (`◆ 承認の問い: 項目なし「問い」`). Next Actions opens on the first question.
+  Details shows the whole question, and it is answered in place:
   `y` approves (approval, send, permission) or picks the recommended choice
   (desk, worker); `n` pressed twice declines (the first `n` only asks again,
   any other key takes it back); `o` writes the answer (a reason for a

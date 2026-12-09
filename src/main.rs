@@ -88,6 +88,8 @@ const LARGE_POPUP: (u16, u16) = (POPUP_WIDTH * 2, 33);
 
 /// Whether the user is the one to move this open item next. Writing to the
 /// agent passes the turn to it until it replies or hands back.
+/// `awaiting_approval`: a live approval or a waiting question is on it, for
+/// the user to answer even while the agent has the turn.
 fn users_turn(item: &Item, today: &str, awaiting_approval: bool) -> bool {
     if awaiting_approval {
         return true;
@@ -178,6 +180,16 @@ enum RowTarget {
     Item(usize),
 }
 
+/// A place the cursor stops on in a box: a question on its own row, a task
+/// row, or one of the questions asked on the task at that row (Next
+/// Actions shows them in that task's row, one stop each).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Slot {
+    Question(i64),
+    Row(usize),
+    Asked(usize, i64),
+}
+
 /// Where the last frame drew what a click can land on, so a mouse event
 /// maps to what was on screen. Empty while the terminal is too small.
 #[derive(Default)]
@@ -214,12 +226,17 @@ impl DetailText {
     /// The code Details shows, once each: the latest message first, and
     /// from its top within a message.
     fn codes(&self) -> Vec<String> {
-        let texts: Vec<&str> = if self.question.is_some() {
-            vec![&self.question_body]
-        } else {
-            let turns = self.turns.iter().rev().map(|(_, _, body)| body.as_str());
-            turns.chain([self.title.as_str()]).collect()
-        };
+        // A focused question's code first, then its task's, if shown.
+        let question = self
+            .question
+            .is_some()
+            .then_some(self.question_body.as_str());
+        let turns = self.turns.iter().rev().map(|(_, _, body)| body.as_str());
+        let texts: Vec<&str> = question
+            .into_iter()
+            .chain(turns)
+            .chain([self.title.as_str()])
+            .collect();
         let mut codes: Vec<String> = Vec::new();
         for code in texts.into_iter().flat_map(render::codes) {
             if !code.trim().is_empty() && !codes.contains(&code) {
@@ -230,12 +247,23 @@ impl DetailText {
     }
 
     fn paragraph(&self, width: u16, links: &mut render::Links) -> Paragraph<'static> {
+        // A focused question first, as it is; the task it was asked on (if
+        // any) below a rule.
+        let mut styles: Vec<Line<'static>> = Vec::new();
         if let Some(lines) = &self.question {
-            return Paragraph::new(lines.clone())
-                .style(BASE)
-                .wrap(Wrap { trim: false });
+            styles.extend(lines.iter().cloned());
+            if self.title.is_empty() && self.turns.is_empty() {
+                return Paragraph::new(styles)
+                    .style(BASE)
+                    .wrap(Wrap { trim: false });
+            }
+            styles.push(Line::default());
+            styles.push(Line::styled(
+                "─".repeat(usize::from(width)),
+                Style::new().fg(Color::Rgb(115, 122, 162)),
+            ));
         }
-        let mut styles = render::markdown_links(&self.title, width, links);
+        styles.extend(render::markdown_links(&self.title, width, links));
         if !self.turns.is_empty() {
             let turns: Vec<_> = self
                 .turns
@@ -394,6 +422,9 @@ struct Desk {
     /// The question focused in Next Actions (answered there with y/n/o),
     /// and its place in the list, to focus the next one once it is answered.
     focused_question: Option<i64>,
+    /// The task the focused question was asked on, while Next Actions
+    /// shows it in that task's row.
+    focused_task: Option<i64>,
     focus_slot: usize,
     /// The focused question Details has shown down to its last line.
     question_read: Option<i64>,
@@ -488,6 +519,7 @@ impl Desk {
             question_page: QUESTION_PAGE,
             question_nudged: false,
             focused_question: None,
+            focused_task: None,
             focus_slot: 0,
             question_read: None,
             inline_nudged: false,
@@ -505,8 +537,27 @@ impl Desk {
             screen_area: Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT),
             mode: Mode::Desk,
         };
+        desk.questions = desk.store.questions(questions::now()).unwrap_or_default();
         desk.reload()?;
         Ok(desk)
+    }
+
+    /// Takes the waiting questions as now stored. A question that came or
+    /// went on an item moves that item in or out of Next Actions, so the
+    /// boxes are read again; then the focus settles (`next`: onto the one
+    /// that takes an answered question's place).
+    fn set_questions(&mut self, questions: Vec<questions::Question>, next: bool) {
+        let on_items = |qs: &[questions::Question]| {
+            let mut ids: Vec<i64> = qs.iter().filter_map(|q| q.item_id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let moved = on_items(&self.questions) != on_items(&questions);
+        self.questions = questions;
+        if moved && let Err(e) = self.reload() {
+            self.status = e.to_string();
+        }
+        self.settle_focus(next);
     }
 
     /// "#ID 題名" of an item a question is about, or a label when it has none.
@@ -527,11 +578,36 @@ impl Desk {
         }
     }
 
-    /// The row Next Actions shows for each waiting question, in order: what
-    /// kind it is, its item, and its title. j/k focuses it like a task row.
-    fn question_rows(&self) -> Vec<String> {
+    /// The questions asked on the task with this id while Next Actions
+    /// lists it: they show in its row, not as rows of their own.
+    fn asked_on(&self, item: i64) -> Vec<&questions::Question> {
+        if !self.entries[NEXT].iter().any(|it| it.id == item) {
+            return Vec::new();
+        }
         self.questions
             .iter()
+            .filter(|q| q.item_id == Some(item))
+            .collect()
+    }
+
+    /// Whether a question shows in its task's row in Next Actions.
+    fn in_item(&self, q: &questions::Question) -> bool {
+        q.item_id
+            .is_some_and(|id| self.entries[NEXT].iter().any(|it| it.id == id))
+    }
+
+    /// The questions Next Actions lists as rows of their own: those without
+    /// a task, or whose task it does not list.
+    fn standalone(&self) -> Vec<&questions::Question> {
+        self.questions.iter().filter(|q| !self.in_item(q)).collect()
+    }
+
+    /// The row Next Actions shows for each question of its own, in order:
+    /// what kind it is, its item, and its title. j/k focuses it like a task
+    /// row.
+    fn question_rows(&self) -> Vec<String> {
+        self.standalone()
+            .into_iter()
             .map(|q| {
                 format!(
                     "◆ {}: {}「{}」",
@@ -543,6 +619,43 @@ impl Desk {
             .collect()
     }
 
+    /// Where the cursor can stop in the selected box, top to bottom.
+    fn slots(&self) -> Vec<Slot> {
+        let rows = self.entries[self.selected_box].iter().enumerate();
+        if self.selected_box != NEXT {
+            return rows.map(|(row, _)| Slot::Row(row)).collect();
+        }
+        let mut slots: Vec<Slot> = self
+            .standalone()
+            .into_iter()
+            .map(|q| Slot::Question(q.id))
+            .collect();
+        for (row, item) in rows {
+            let asked = self.asked_on(item.id);
+            if asked.is_empty() {
+                slots.push(Slot::Row(row));
+            } else {
+                slots.extend(asked.into_iter().map(|q| Slot::Asked(row, q.id)));
+            }
+        }
+        slots
+    }
+
+    /// The slot the cursor is on.
+    fn slot(&self) -> Option<Slot> {
+        let slots = self.slots();
+        let at = match self.focused() {
+            Some(q) => slots
+                .iter()
+                .position(|s| matches!(s, Slot::Question(id) | Slot::Asked(_, id) if *id == q.id)),
+            None => slots.iter().position(|s| match s {
+                Slot::Row(row) | Slot::Asked(row, _) => *row == self.selected_row,
+                Slot::Question(_) => false,
+            }),
+        };
+        at.map(|at| slots[at])
+    }
+
     /// The task under the cursor; none while a question or the Agents pane
     /// has the focus, so keys that change a task never reach a hidden one.
     fn picked(&self) -> Option<&Item> {
@@ -550,6 +663,17 @@ impl Desk {
             return None;
         }
         self.row_item()
+    }
+
+    /// The task Details shows: the one under the cursor, also while one of
+    /// the questions asked on it has the focus.
+    fn detail_item(&self) -> Option<&Item> {
+        match self.focused() {
+            Some(q) if self.in_item(q) => self.row_item(),
+            Some(_) => None,
+            None if self.agents.on => None,
+            None => self.row_item(),
+        }
     }
 
     /// The task at the selected row, whether or not a question has the focus.
@@ -566,10 +690,28 @@ impl Desk {
     }
 
     /// Focus a question (or the task rows with `None`). Details starts from
-    /// the top and a new question must be read to its end again.
+    /// the top and a new question must be read to its end again. A question
+    /// asked on a task moves the cursor to that task's row.
     fn focus_question(&mut self, id: Option<i64>) {
-        if let Some(slot) = id.and_then(|id| self.questions.iter().position(|q| q.id == id)) {
-            self.focus_slot = slot;
+        let q = id.and_then(|id| self.questions.iter().find(|q| q.id == id));
+        let task = q
+            .and_then(|q| q.item_id)
+            .filter(|item| self.entries[NEXT].iter().any(|it| it.id == *item));
+        match (q, task) {
+            (Some(_), Some(task)) => {
+                self.focused_task = Some(task);
+                if let Some(row) = self.entries[NEXT].iter().position(|it| it.id == task) {
+                    self.selected_row = row;
+                }
+            }
+            (Some(q), None) => {
+                self.focused_task = None;
+                let id = q.id;
+                if let Some(slot) = self.standalone().iter().position(|q| q.id == id) {
+                    self.focus_slot = slot;
+                }
+            }
+            (None, _) => self.focused_task = None,
         }
         if self.focused_question != id {
             self.detail_scroll = 0;
@@ -582,7 +724,8 @@ impl Desk {
 
     /// After the questions change: a focused question that was answered or
     /// expired hands the focus to the one now in its place (`next`), or to
-    /// the task rows.
+    /// the task rows. One asked on a task hands it to the next one asked on
+    /// that task, else leaves the cursor on the task.
     fn settle_focus(&mut self, next: bool) {
         let Some(id) = self.focused_question else {
             return;
@@ -590,33 +733,40 @@ impl Desk {
         if self.selected_box != NEXT {
             return self.focus_question(None);
         }
+        let task_row = self
+            .focused_task
+            .and_then(|task| self.entries[NEXT].iter().position(|it| it.id == task));
+        if let Some(row) = task_row {
+            self.selected_row = row;
+        }
         if self.questions.iter().any(|q| q.id == id) {
             return;
         }
-        let slot = self.focus_slot.min(self.questions.len().saturating_sub(1));
-        let then = next
-            .then(|| self.questions.get(slot).map(|q| q.id))
-            .flatten();
+        if let Some(task) = self.focused_task {
+            let then = next
+                .then(|| self.asked_on(task).first().map(|q| q.id))
+                .flatten();
+            return self.focus_question(then);
+        }
+        let standalone = self.standalone();
+        let slot = self.focus_slot.min(standalone.len().saturating_sub(1));
+        let then = next.then(|| standalone.get(slot).map(|q| q.id)).flatten();
         self.focus_question(then);
     }
 
-    /// Move the cursor one row. Next Actions runs through its questions,
-    /// then its tasks; `wrap` goes round from the last row to the first.
+    /// Move the cursor one stop. Next Actions runs through its questions,
+    /// then its tasks, each question asked on a task a stop in that task's
+    /// row; `wrap` goes round from the last stop to the first.
     fn move_row(&mut self, down: bool, wrap: bool) {
-        let tasks = self.entries[self.selected_box].len();
-        let asked = if self.selected_box == NEXT {
-            self.questions.len()
-        } else {
-            0
-        };
-        let len = asked + tasks;
+        let slots = self.slots();
+        let len = slots.len();
         if len == 0 {
             return;
         }
-        let at = match self.focused().map(|q| q.id) {
-            Some(id) => self.questions.iter().position(|q| q.id == id).unwrap_or(0),
-            None => asked + self.selected_row.min(tasks.saturating_sub(1)),
-        };
+        let at = self
+            .slot()
+            .and_then(|slot| slots.iter().position(|s| *s == slot))
+            .unwrap_or(0);
         let to = match (down, wrap) {
             (true, true) => (at + 1) % len,
             (false, true) => (at + len - 1) % len,
@@ -626,12 +776,21 @@ impl Desk {
         if to == at {
             return;
         }
-        if to < asked {
-            self.focus_question(Some(self.questions[to].id));
-        } else {
-            self.focus_question(None);
-            self.selected_row = to - asked;
-            self.detail_scroll = 0;
+        self.go_to(slots[to]);
+    }
+
+    fn go_to(&mut self, slot: Slot) {
+        match slot {
+            Slot::Question(id) => self.focus_question(Some(id)),
+            Slot::Asked(row, id) => {
+                self.selected_row = row;
+                self.focus_question(Some(id));
+            }
+            Slot::Row(row) => {
+                self.focus_question(None);
+                self.selected_row = row;
+                self.detail_scroll = 0;
+            }
         }
     }
 
@@ -748,7 +907,13 @@ impl Desk {
                 || query.is_empty()
                 || item.title.to_lowercase().contains(&query)
                 || item.body.to_lowercase().contains(&query);
-            let mine = users_turn(&item, &self.today, waiting_approval == Some(item.id));
+            // A question waiting on an item is the user's to answer, there.
+            let asked = self.questions.iter().any(|q| q.item_id == Some(item.id));
+            let mine = users_turn(
+                &item,
+                &self.today,
+                waiting_approval == Some(item.id) || asked,
+            );
             // A Next Actions projection must not change the persisted assignee or
             // remove the original project/waiting entry.
             if box_id != NEXT && mine && (self.selected_box != NEXT || matches) {
@@ -774,16 +939,18 @@ impl Desk {
                 entries[shown].push(item);
             }
         }
-        // Each box keeps its order (by id) except that the items with an
-        // unread agent reply come first, then the ones read in this session,
-        // the latest read first, so a reply just read stays near where it
-        // was; in Next Actions a live approval goes before them all. The
-        // sorts are stable, and the cursor follows its item below.
+        // Each box keeps its order (by id) except that the items a question
+        // waits on come first, then the items with an unread agent reply,
+        // then the ones read in this session, the latest read first, so a
+        // reply just read stays near where it was; in Next Actions a live
+        // approval goes before them all. The sorts are stable, and the
+        // cursor follows its item below.
         let rank = |item: &Item| {
+            let asked = self.questions.iter().any(|q| q.item_id == Some(item.id));
             let read = (!item.unread_reply)
                 .then(|| self.read_order.iter().position(|&x| x == item.id))
                 .flatten();
-            (!item.unread_reply, read.unwrap_or(usize::MAX))
+            (!asked, !item.unread_reply, read.unwrap_or(usize::MAX))
         };
         for rows in &mut entries {
             rows.sort_by_key(rank);
@@ -851,11 +1018,12 @@ impl Desk {
         if clear && let Err(e) = self.reload() {
             self.status = e.to_string();
         }
-        // Next Actions opens on its first row: a waiting question, if any.
-        let first = (self.selected_box == NEXT)
-            .then(|| self.questions.first().map(|q| q.id))
-            .flatten();
-        self.focus_question(first);
+        // Next Actions opens on its first stop: a waiting question (of its
+        // own, or the first asked on the top task), if any.
+        match self.slots().first() {
+            Some(&slot) if self.selected_box == NEXT => self.go_to(slot),
+            _ => self.focus_question(None),
+        }
     }
 
     /// A click moves the focus to what was under it; the wheel scrolls
@@ -1107,7 +1275,19 @@ impl Desk {
                 self.focus_question(Some(id))
             }
             Some(RowTarget::Item(row)) if row < self.entries[i].len() => {
-                if self.focused().is_some() || row != self.selected_row {
+                // A task asked about: a click focuses its first question,
+                // unless one of them already has the focus.
+                let item = self.entries[i][row].id;
+                let asked: Vec<i64> = if i == NEXT {
+                    self.asked_on(item).iter().map(|q| q.id).collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(&first) = asked.first() {
+                    if !self.focused_question.is_some_and(|id| asked.contains(&id)) {
+                        self.go_to(Slot::Asked(row, first));
+                    }
+                } else if self.focused().is_some() || row != self.selected_row {
                     self.focus_question(None);
                     self.selected_row = row;
                     self.detail_scroll = 0;
@@ -2042,11 +2222,11 @@ impl Desk {
             Err(e) => e.to_string(),
         };
         self.mode = Mode::Desk;
-        if let Ok(q) = self.store.questions(questions::now()) {
-            self.questions = q;
-        }
         // Answered in Next Actions: the next waiting question takes its place.
-        self.settle_focus(true);
+        match self.store.questions(questions::now()) {
+            Ok(q) => self.set_questions(q, true),
+            Err(_) => self.settle_focus(true),
+        }
     }
 
     fn tick(&mut self, now: Instant) {
@@ -2114,10 +2294,9 @@ impl Desk {
         self.poll_log(now);
         self.check_dispatch(now);
         if let Ok(q) = self.store.questions(questions::now()) {
-            self.questions = q;
             // Gone elsewhere (expired, answered from the CLI): back to the
             // tasks, so a key meant for it never answers another question.
-            self.settle_focus(false);
+            self.set_questions(q, false);
         }
         let ready: Vec<_> = self
             .mock_due
@@ -2548,12 +2727,18 @@ impl Desk {
             let selected = i == self.selected_box;
             // The Agents pane takes the highlight, not the place in the box.
             let lit = selected && !self.agents.on;
-            // Next Actions lists its waiting questions first, as rows the
-            // cursor stops on like the tasks below them.
-            let asked = if i == NEXT { self.questions.len() } else { 0 };
+            // Next Actions lists the questions of their own first, as rows
+            // the cursor stops on like the tasks below them; a question asked
+            // on a task it lists shows in that task's row instead.
+            let standalone: Vec<i64> = if i == NEXT {
+                self.standalone().iter().map(|q| q.id).collect()
+            } else {
+                Vec::new()
+            };
+            let asked = standalone.len();
             let focused = if selected {
                 self.focused()
-                    .and_then(|q| self.questions.iter().position(|x| x.id == q.id))
+                    .and_then(|q| standalone.iter().position(|id| *id == q.id))
             } else {
                 None
             };
@@ -2605,11 +2790,11 @@ impl Desk {
             };
             let questions: Vec<_> = question_rows
                 .into_iter()
-                .zip(self.questions.iter())
+                .zip(standalone.iter())
                 .enumerate()
                 .skip(offset)
-                .map(|(row, (text, q))| {
-                    targets.push(RowTarget::Question(q.id));
+                .map(|(row, (text, &id))| {
+                    targets.push(RowTarget::Question(id));
                     ListItem::new(text).style(if focused == Some(row) {
                         Style::new()
                             .fg(BG)
@@ -2628,8 +2813,15 @@ impl Desk {
                 .enumerate()
                 .skip(skip)
                 .map(|(row, item)| {
+                    let on_item: Vec<&questions::Question> = self
+                        .questions
+                        .iter()
+                        .filter(|q| q.item_id == Some(item.id))
+                        .collect();
+                    let picked = lit && focused.is_none() && row == self.selected_row;
                     ListItem::new(format!(
-                        "{}{}{}",
+                        "{}{}{}{}",
+                        asked_badge(&on_item),
                         if i == NEXT
                             && let Some(review) =
                                 self.live_review.as_ref().filter(|n| n.item_id == item.id)
@@ -2646,10 +2838,17 @@ impl Desk {
                         },
                         format_task(item, i, &self.today)
                     ))
-                    .style(row_style(
-                        item,
-                        lit && focused.is_none() && row == self.selected_row,
-                    ))
+                    .style(if on_item.is_empty() {
+                        row_style(item, picked)
+                    } else if picked {
+                        // As a focused question row: the questions are in it.
+                        Style::new()
+                            .fg(BG)
+                            .bg(Color::Rgb(224, 175, 104))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        question_style
+                    })
                 });
             let live = live.map(|row| ListItem::new(row).style(question_style));
             let items = live
@@ -2659,8 +2858,15 @@ impl Desk {
                 .collect::<Vec<_>>();
             f.render_widget(List::new(items).block(block), rect);
         }
-        let (title, messages) = self.picked().map_or_else(
-            || ("(empty box)".into(), Vec::new()),
+        // A question of its own fills Details alone; one asked on a task
+        // shows above that task.
+        let empty = if self.focused().is_some() {
+            ""
+        } else {
+            "(empty box)"
+        };
+        let (title, messages) = self.detail_item().map_or_else(
+            || (empty.into(), Vec::new()),
             |x| {
                 let who = if x.assignee == "agent" {
                     "エージェント"
@@ -2796,19 +3002,51 @@ impl Desk {
             String::new()
         } else {
             format!(
-                " ! 問い {}（2 の先頭。y/n/o で答える）",
+                " ! 問い {}（2 の次の行動の ◆ で y/n/o で答える）",
                 self.questions.len()
             )
         };
         self.hits.detail = detail;
         self.hits.compose = compose;
         let inner = Block::bordered().inner(detail);
-        // A focused question shows in full, as the question popup shows it.
+        // A focused question shows in full, as the question popup shows it;
+        // one asked on a task says which of its questions it is, above it.
         let asked = self.focused().cloned().map(|q| {
             let hook = self.on_approval().map(|p| p.display().to_string());
             let about = self.question_item(q.item_id);
-            let (lines, shown) = question_lines(&q, &about, hook.as_deref(), inner.width, true);
+            let (mut lines, shown) = question_lines(&q, &about, hook.as_deref(), inner.width, true);
+            if let Some(task) = q.item_id.filter(|_| self.in_item(&q)) {
+                let on_task = self.asked_on(task);
+                let at = on_task.iter().position(|x| x.id == q.id).unwrap_or(0);
+                let more = if on_task.len() > 1 {
+                    "　j/k: この項目のほかの問い"
+                } else {
+                    ""
+                };
+                lines.insert(
+                    0,
+                    Line::styled(
+                        format!(
+                            "◆ この項目への問い {}/{}（下に項目の中身）{more}",
+                            at + 1,
+                            on_task.len()
+                        ),
+                        Style::new()
+                            .fg(Color::Rgb(224, 175, 104))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+                lines.insert(1, Line::default());
+            }
             (q, lines, shown)
+        });
+        // Where the question ends in Details: it is read once its last line
+        // has been on screen, whatever follows it.
+        let question_max = asked.as_ref().map(|(_, lines, _)| {
+            let rows = Paragraph::new(lines.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner.width.max(1));
+            u16::try_from(rows.saturating_sub(usize::from(inner.height))).unwrap_or(u16::MAX)
         });
         let agent = self.picked_agent().map(|row| self.agent_detail(&row));
         let unread = agent.as_ref().and_then(|agent| agent.unread);
@@ -2874,7 +3112,8 @@ impl Desk {
         // Width the question's own footer takes from the bottom border.
         let mut taken = 0;
         if let Some((q, _, _)) = &asked {
-            if self.detail_scroll >= self.detail_max {
+            let question_max = question_max.unwrap_or(self.detail_max);
+            if self.detail_scroll >= question_max {
                 self.question_read = Some(q.id);
             }
             block = Block::bordered()
@@ -2882,7 +3121,7 @@ impl Desk {
                 .border_style(Style::new().fg(Color::Rgb(224, 175, 104)));
             let (footer, warn) = inline_footer(
                 q,
-                self.detail_max - self.detail_scroll,
+                question_max.saturating_sub(self.detail_scroll),
                 self.question_read == Some(q.id),
                 self.inline_nudged,
                 self.pending_no == Some(q.id),
@@ -3430,6 +3669,16 @@ fn list_mark(item: &Item, spin: usize) -> &'static str {
     match handling(item) {
         None | Some(Handling::Replied) => "",
         Some(h) => h.mark(spin),
+    }
+}
+
+/// The mark before a task a question waits on: what kind it is, or how
+/// many there are.
+fn asked_badge(asked: &[&questions::Question]) -> String {
+    match asked {
+        [] => String::new(),
+        [q] => format!("◆ {} · ", q.kind.label()),
+        many => format!("◆ 問い {} 件 · ", many.len()),
     }
 }
 
@@ -5245,27 +5494,23 @@ mod tests {
         let first = ask(&mut store, Some(item.id), "Which name");
         ask(&mut store, None, "Loose one");
         let mut desk = Desk::new(Box::new(store), false).unwrap();
-        desk.questions = desk.store.questions(questions::now()).unwrap();
+        // The question asked on an item shows in that item's row, the loose
+        // one in a row of its own.
         assert_eq!(
             desk.question_rows(),
-            [
-                format!(
-                    "◆ worker の問い: #{} Synthetic asked「Which name」",
-                    item.id
-                ),
-                "◆ worker の問い: 項目なし「Loose one」".to_owned(),
-            ]
+            ["◆ worker の問い: 項目なし「Loose one」".to_owned()]
         );
         // Wide text renders with padding; compare without spaces.
         let screen = view(&mut desk, 140, 40).concat().replace(' ', "");
         assert!(!screen.contains("!問い("), "{screen}");
         assert!(
-            screen.contains(&format!("◆workerの問い:#{}Syntheticasked", item.id)),
+            !screen.contains(&format!("◆workerの問い:#{}Syntheticasked", item.id)),
             "{screen}"
         );
+        assert!(screen.contains("◆workerの問い·Syntheticasked"), "{screen}");
         assert!(screen.contains("◆workerの問い:項目なし"), "{screen}");
         assert!(
-            screen.contains("!問い2（2の先頭。y/n/oで答える）"),
+            screen.contains("!問い2（2の次の行動の◆でy/n/oで答える）"),
             "{screen}"
         );
         press(&mut desk, '!');
@@ -6719,6 +6964,97 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn questions_on_an_item_show_and_are_answered_in_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lazygtd.db");
+        let mut store = Sqlite::open(&db).unwrap();
+        let plain = store.add_with_body("Synthetic plain", "", "user").unwrap();
+        store
+            .move_to(plain.id, plain.revision, "next", "user")
+            .unwrap();
+        // Waiting For, not the user's turn: only the questions bring it in.
+        let item = store.add_with_body("Synthetic held", "", "user").unwrap();
+        let item = store
+            .move_to(item.id, item.revision, "waiting", "user")
+            .unwrap();
+        let import = |store: &mut Sqlite, q: serde_json::Value| {
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        };
+        let long = (1..=60).map(|n| format!("step {n}\n")).collect::<String>();
+        let approval = import(
+            &mut store,
+            serde_json::json!({"kind": "approval", "title": "Run it?", "item_id": item.id,
+                "body": "Synthetic", "command": format!("synthetic-tool\n{long}")}),
+        );
+        let pick = import(
+            &mut store,
+            serde_json::json!({"kind": "worker", "title": "Pick one", "body": "b",
+                "item_id": item.id,
+                "choices": [{"id": 1, "label": "Keep", "recommended": true},
+                            {"id": 2, "label": "Drop", "recommended": false}]}),
+        );
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        let compact = |desk: &mut Desk| view(desk, 120, 40).join("\n").replace(' ', "");
+
+        // One row for the item, on top, with its questions in it; no rows
+        // of their own. It stays under Waiting For too, with the same mark.
+        assert!(desk.question_rows().is_empty());
+        let next: Vec<i64> = desk.entries[NEXT].iter().map(|x| x.id).collect();
+        assert_eq!(next, [item.id, plain.id]);
+        assert!(desk.entries[WAITING].iter().any(|x| x.id == item.id));
+        desk.select(NEXT);
+        assert_eq!(desk.focused().unwrap().id, approval);
+        assert_eq!(desk.selected_row, 0);
+        assert!(desk.picked().is_none());
+        assert_eq!(desk.detail_item().unwrap().id, item.id);
+        let screen = compact(&mut desk);
+        assert!(screen.contains("◆問い2件·Syntheticheld"), "{screen}");
+        assert!(!screen.contains("承認の問い:"), "{screen}");
+        assert!(screen.contains("◆この項目への問い1/2"), "{screen}");
+        assert!(screen.contains("1of2"), "{screen}");
+
+        // j steps through the item's questions in its row, then on.
+        press(&mut desk, 'j');
+        assert_eq!(desk.focused().unwrap().id, pick);
+        assert_eq!(desk.selected_row, 0);
+        press(&mut desk, 'j');
+        assert!(desk.focused().is_none());
+        assert_eq!(desk.picked().unwrap().id, plain.id);
+        press(&mut desk, 'k');
+        press(&mut desk, 'k');
+        assert_eq!(desk.focused().unwrap().id, approval);
+
+        // The item shows below the question in Details; y needs the
+        // question read to its end, not the item's.
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, approval), (None, None));
+        for _ in 0..40 {
+            view(&mut desk, 120, 40);
+            press(&mut desk, ' ');
+        }
+        let screen = compact(&mut desk);
+        assert!(screen.contains("Syntheticheld"), "{screen}");
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, approval).0, Some(1));
+        // The next question on the same item takes its place.
+        assert_eq!(desk.focused().unwrap().id, pick);
+        assert_eq!(desk.picked(), None);
+        let screen = compact(&mut desk);
+        assert!(screen.contains("◆workerの問い·Syntheticheld"), "{screen}");
+
+        // Answered all: the item goes back to Waiting For only, and the
+        // cursor is on the task rows.
+        press(&mut desk, 'y');
+        assert_eq!(kept_answer(&db, pick).0, Some(1));
+        assert!(desk.focused().is_none());
+        let next: Vec<i64> = desk.entries[NEXT].iter().map(|x| x.id).collect();
+        assert_eq!(next, [plain.id]);
+        assert_eq!(desk.picked().unwrap().id, plain.id);
     }
 
     #[test]
