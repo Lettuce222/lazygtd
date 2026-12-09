@@ -190,7 +190,11 @@ stand: `◌` waits for the orchestrator (or the next run) to pick them up, a
 spinning `⠋` means an agent has them or is running. An unread agent reply
 turns the row's text green (the cursor on it is green, too) and lifts the row
 to the top of its box, below a live approval, until you read it; the other rows
-keep their order, and the cursor stays on the item it was on.
+keep their order, and the cursor stays on the item it was on. A reply is read
+when you move off it (another row, box or agent) after it was open for five
+seconds or more; a glance leaves it unread, and staying on it does not read
+it. A reply just read leads the read rows of its box, the latest read first,
+until lazygtd restarts, so it does not jump back to its old place.
 Details spell it out with who has them and how long ago you wrote.
 
 The title stays the request as written; each box puts what matters there in

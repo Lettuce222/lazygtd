@@ -160,6 +160,8 @@ const REDRAW: Duration = Duration::from_millis(250);
 const BACKGROUND_POLL: Duration = Duration::from_secs(10);
 /// How often the Agents pane reads the agent CLI's session list.
 const AGENT_POLL: Duration = Duration::from_secs(5);
+/// How long an unread reply must stay open before moving off it reads it.
+const READ_AFTER: Duration = Duration::from_secs(5);
 
 /// Rows one notch of the mouse wheel scrolls Details or a question.
 const WHEEL_ROWS: u16 = 3;
@@ -351,7 +353,11 @@ struct Desk {
     detail_page: u16,
     detail_max: u16,
     mock_due: BTreeMap<i64, Instant>,
+    /// The unread reply open now (item, last unread message) and since when.
     reading: Option<(i64, i64, Instant)>,
+    /// Items whose reply was read in this session, the latest first: they
+    /// lead the read rows of their box until lazygtd restarts.
+    read_order: Vec<i64>,
     today: String,
     questions: Vec<questions::Question>,
     profile_path: Option<PathBuf>,
@@ -450,6 +456,7 @@ impl Desk {
             mock_due: BTreeMap::new(),
             spin: 0,
             reading: None,
+            read_order: Vec::new(),
             today: String::new(),
             questions: Vec::new(),
             profile_path: None,
@@ -764,11 +771,18 @@ impl Desk {
             }
         }
         // Each box keeps its order (by id) except that the items with an
-        // unread agent reply come first, and in Next Actions a live approval
-        // before them. The sorts are stable, and the cursor follows its item
-        // below.
+        // unread agent reply come first, then the ones read in this session,
+        // the latest read first, so a reply just read stays near where it
+        // was; in Next Actions a live approval goes before them all. The
+        // sorts are stable, and the cursor follows its item below.
+        let rank = |item: &Item| {
+            let read = (!item.unread_reply)
+                .then(|| self.read_order.iter().position(|&x| x == item.id))
+                .flatten();
+            (!item.unread_reply, read.unwrap_or(usize::MAX))
+        };
         for rows in &mut entries {
-            rows.sort_by_key(|item| !item.unread_reply);
+            rows.sort_by_key(rank);
         }
         if let Some(id) = waiting_approval {
             entries[NEXT].sort_by_key(|item| item.id != id);
@@ -828,7 +842,6 @@ impl Desk {
         let clear = !self.query.is_empty();
         self.query.clear();
         self.detail_scroll = 0;
-        self.reading = None;
         self.selected_box = i % BOXES.len();
         self.selected_row = 0;
         if clear && let Err(e) = self.reload() {
@@ -2343,51 +2356,53 @@ impl Desk {
         });
     }
 
+    /// Watches which unread reply is open. A reply counts as read when the
+    /// user moves off it (another row, box or agent, or the reply scrolled
+    /// out of the agent's log) after it was open for `READ_AFTER`; a glance
+    /// leaves it unread, and staying on it, or a popup over it, does not
+    /// read it.
     fn observe_read(&mut self, now: Instant) {
-        if self.agents.on {
-            // An agent's log can be long: only a reply on screen is read.
-            match self.agents.seen.filter(|_| self.mode == Mode::Desk) {
-                Some((id, through)) => self.reading_reply(id, through, now),
-                None => self.reading = None,
-            }
+        if self.mode != Mode::Desk {
             return;
         }
-        let Some(item) = self
-            .picked()
-            .filter(|item| item.unread_reply && matches!(self.mode, Mode::Desk))
-        else {
-            self.reading = None;
+        let open = self.open_reply();
+        let Some((id, through, since)) = self.reading else {
+            self.reading = open.map(|(id, through)| (id, through, now));
             return;
         };
-        let id = item.id;
-        let Ok(messages) = self.store.conversation(id) else {
+        // Still on it: the same reply, or its agent with the reply scrolled
+        // out of the log.
+        let same_agent = open.is_none() && self.picked_agent().and_then(|row| row.item) == Some(id);
+        if open == Some((id, through)) || same_agent {
             return;
-        };
-        let Some(through) = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "agent" && !m.read)
-            .map(|m| m.id)
-        else {
-            return;
-        };
-        self.reading_reply(id, through, now);
+        }
+        self.reading = open.map(|(id, through)| (id, through, now));
+        if now.saturating_duration_since(since) >= READ_AFTER
+            && self.store.mark_read(id, through).is_ok()
+        {
+            // Read now: on top of the read rows, not back in its old place.
+            self.read_order.retain(|&x| x != id);
+            self.read_order.insert(0, id);
+            let _ = self.reload();
+        }
     }
 
-    /// A reply on screen counts as read after a moment.
-    fn reading_reply(&mut self, id: i64, through: i64, now: Instant) {
-        if let Some((old_id, old_reply, since)) = self.reading
-            && (old_id, old_reply) == (id, through)
-        {
-            if now.saturating_duration_since(since) >= Duration::from_millis(800)
-                && self.store.mark_read(id, through).is_ok()
-            {
-                self.reading = None;
-                let _ = self.reload();
-            }
-        } else {
-            self.reading = Some((id, through, now));
+    /// The unread reply open now: its item and the last unread message.
+    fn open_reply(&self) -> Option<(i64, i64)> {
+        if self.agents.on {
+            // An agent's log can be long: only a reply on screen is open.
+            return self.agents.seen;
         }
+        let id = self.picked().filter(|item| item.unread_reply)?.id;
+        let through = self
+            .store
+            .conversation(id)
+            .ok()?
+            .iter()
+            .rev()
+            .find(|m| m.role == "agent" && !m.read)?
+            .id;
+        Some((id, through))
     }
 
     /// The Agents pane: one row per agent at work, naming its item and what
@@ -4430,10 +4445,17 @@ mod tests {
         assert!(desk.store.conversation(id - 1).unwrap().is_empty());
         let now = Instant::now();
         desk.observe_read(now);
-        desk.observe_read(now + Duration::from_millis(790));
+        // Open, however long, it stays unread; moving off it reads it.
+        desk.observe_read(now + Duration::from_secs(60));
         assert!(desk.store.show(id).unwrap().unread_reply);
-        desk.observe_read(now + Duration::from_millis(810));
+        desk.select(INBOX);
+        desk.observe_read(now + Duration::from_secs(61));
         assert!(!desk.store.show(id).unwrap().unread_reply);
+        desk.select(NEXT);
+        desk.selected_row = desk.entries[NEXT]
+            .iter()
+            .position(|row| row.id == id)
+            .unwrap();
         desk.key(enter);
         desk.paste("さらにお願いします");
         desk.key(enter);
@@ -5307,6 +5329,73 @@ mod tests {
             "{picked}: {}",
             rows.join("\n")
         );
+    }
+
+    #[test]
+    fn moving_off_a_reply_reads_it_and_it_leads_the_read_rows() {
+        let mut store = Sqlite::demo().unwrap();
+        let mut add = |title: &str| {
+            let item = store.add_with_body(title, "", "user").unwrap();
+            store
+                .move_to(item.id, item.revision, "next", "user")
+                .unwrap()
+        };
+        let first = add("Synthetic first");
+        let second = add("Synthetic second");
+        let third = add("Synthetic third");
+        for item in [&second, &third] {
+            store
+                .reply(item.id, item.revision, "Done", "agent")
+                .unwrap();
+        }
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        let ids = [first.id, second.id, third.id];
+        let order = |desk: &Desk| -> Vec<i64> {
+            desk.entries[NEXT]
+                .iter()
+                .map(|i| i.id)
+                .filter(|id| ids.contains(id))
+                .collect()
+        };
+        let row_of = |desk: &Desk, id| desk.entries[NEXT].iter().position(|i| i.id == id);
+        let unread = |desk: &Desk, id| desk.store.show(id).unwrap().unread_reply;
+        assert_eq!(order(&desk), [second.id, third.id, first.id]);
+        desk.selected_row = row_of(&desk, third.id).unwrap();
+        let t0 = Instant::now();
+        desk.observe_read(t0);
+
+        // Move the cursor as j/k or a click would.
+        let go = |desk: &mut Desk, id| desk.selected_row = row_of(desk, id).unwrap();
+        // A glance: off it within READ_AFTER, it stays unread.
+        go(&mut desk, first.id);
+        desk.observe_read(t0 + Duration::from_secs(2));
+        assert!(unread(&desk, third.id));
+        go(&mut desk, third.id);
+        desk.observe_read(t0 + Duration::from_secs(3));
+
+        // Open for longer, it stays unread until the cursor moves off it.
+        desk.observe_read(t0 + Duration::from_secs(30));
+        assert!(unread(&desk, third.id));
+        let before = row_of(&desk, first.id);
+        go(&mut desk, first.id);
+        desk.observe_read(t0 + Duration::from_secs(31));
+        assert!(!unread(&desk, third.id));
+        // Read, it leads the read rows instead of going back to its place
+        // after the first, and the row the cursor moved to does not move.
+        assert_eq!(order(&desk), [second.id, third.id, first.id]);
+        assert_eq!(desk.picked().unwrap().id, first.id);
+        assert_eq!(row_of(&desk, first.id), before);
+
+        // The next one read goes above it.
+        go(&mut desk, second.id);
+        desk.observe_read(t0 + Duration::from_secs(40));
+        go(&mut desk, third.id);
+        desk.observe_read(t0 + Duration::from_secs(46));
+        assert!(!unread(&desk, second.id));
+        assert_eq!(order(&desk), [second.id, third.id, first.id]);
+        assert_eq!(desk.picked().unwrap().id, third.id);
+        assert_eq!(desk.read_order[..2], [second.id, third.id]);
     }
 
     #[test]
