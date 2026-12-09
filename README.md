@@ -188,7 +188,9 @@ one you just wrote to) shows under `4 連絡待ち` with `AI ·` until the agent
 replies or hands it back. One mark before the title tells where your words
 stand: `◌` waits for the orchestrator (or the next run) to pick them up, a
 spinning `⠋` means an agent has them or is running. An unread agent reply
-turns the row's text green (the cursor on it is green, too) until you read it.
+turns the row's text green (the cursor on it is green, too) and lifts the row
+to the top of its box, below a live approval, until you read it; the other rows
+keep their order, and the cursor stays on the item it was on.
 Details spell it out with who has them and how long ago you wrote.
 
 The title stays the request as written; each box puts what matters there in

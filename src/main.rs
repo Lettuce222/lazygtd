@@ -763,6 +763,13 @@ impl Desk {
                 entries[shown].push(item);
             }
         }
+        // Each box keeps its order (by id) except that the items with an
+        // unread agent reply come first, and in Next Actions a live approval
+        // before them. The sorts are stable, and the cursor follows its item
+        // below.
+        for rows in &mut entries {
+            rows.sort_by_key(|item| !item.unread_reply);
+        }
         if let Some(id) = waiting_approval {
             entries[NEXT].sort_by_key(|item| item.id != id);
         }
@@ -5143,6 +5150,65 @@ mod tests {
             .send_message(item.id, item.revision, "One more", "user")
             .unwrap();
         assert_eq!(handling(&item), Some(Handling::Queued));
+    }
+
+    #[test]
+    fn an_unread_reply_comes_first_in_its_box_and_the_cursor_stays() {
+        let mut store = Sqlite::demo().unwrap();
+        let mut add = |title: &str| {
+            let item = store.add_with_body(title, "", "user").unwrap();
+            store
+                .move_to(item.id, item.revision, "next", "user")
+                .unwrap()
+        };
+        let first = add("Synthetic first");
+        let second = add("Synthetic second");
+        let third = add("Synthetic third");
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        let order = |desk: &Desk| -> Vec<i64> {
+            desk.entries[NEXT]
+                .iter()
+                .map(|i| i.id)
+                .filter(|id| [first.id, second.id, third.id].contains(id))
+                .collect()
+        };
+        assert_eq!(order(&desk), [first.id, second.id, third.id]);
+        desk.selected_row = desk.entries[NEXT]
+            .iter()
+            .position(|i| i.id == second.id)
+            .unwrap();
+
+        // A reply to the third lifts it above the others, which keep their
+        // order; the cursor stays on the second.
+        desk.store
+            .reply(third.id, third.revision, "Done", "agent")
+            .unwrap();
+        desk.reload().unwrap();
+        assert_eq!(order(&desk), [third.id, first.id, second.id]);
+        assert_eq!(desk.entries[NEXT][0].id, third.id);
+        assert_eq!(desk.row_item().map(|i| i.id), Some(second.id));
+
+        // Two unread replies keep their own order (by id).
+        desk.store
+            .reply(second.id, second.revision, "Done", "agent")
+            .unwrap();
+        desk.reload().unwrap();
+        assert_eq!(order(&desk), [second.id, third.id, first.id]);
+        assert_eq!(desk.row_item().map(|i| i.id), Some(second.id));
+
+        // Read, the reply goes back to its place.
+        let through = desk
+            .store
+            .conversation(third.id)
+            .unwrap()
+            .last()
+            .unwrap()
+            .id;
+        desk.store.mark_read(third.id, through).unwrap();
+        desk.reload().unwrap();
+        assert_eq!(order(&desk), [second.id, first.id, third.id]);
+        assert_eq!(desk.row_item().map(|i| i.id), Some(second.id));
     }
 
     #[test]
