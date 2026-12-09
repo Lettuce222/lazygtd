@@ -64,7 +64,6 @@ impl Desk {
     pub(super) fn focus_agents(&mut self) {
         if !self.agents.on {
             self.focus_question(None);
-            self.reading = None;
             self.agents.on = true;
         }
         let rows = self.agent_rows();
@@ -78,7 +77,6 @@ impl Desk {
         if self.agents.on {
             self.agents.on = false;
             self.agents.seen = None;
-            self.reading = None;
             self.detail_scroll = 0;
         }
     }
@@ -92,7 +90,6 @@ impl Desk {
             self.agents.who = who;
             self.agents.polled = None;
             self.agents.seen = None;
-            self.reading = None;
             self.detail_scroll = u16::MAX;
         }
     }
@@ -600,7 +597,8 @@ mod tests {
             detail.turns[3]
         );
 
-        // A reply counts as read here once it is on screen for a moment.
+        // A reply on screen counts as read once the user moves off it, at
+        // least READ_AFTER later; staying on it does not read it.
         let rev = desk.store.show(item).unwrap().revision;
         desk.store
             .reply(item, rev, "Synthetic reply", "agent")
@@ -610,7 +608,14 @@ mod tests {
         assert!(screen.contains("│ ● エージェント"), "{screen}");
         let now = Instant::now();
         desk.observe_read(now);
-        desk.observe_read(now + Duration::from_secs(1));
+        desk.observe_read(now + Duration::from_secs(60));
+        assert!(desk.store.show(item).unwrap().unread_reply);
+        // Scrolled out of the log, the reply is still open: its agent is.
+        desk.agents.seen = None;
+        desk.observe_read(now + Duration::from_secs(61));
+        assert!(desk.store.show(item).unwrap().unread_reply);
+        desk.leave_agents();
+        desk.observe_read(now + Duration::from_secs(62));
         assert!(!desk.store.show(item).unwrap().unread_reply);
 
         // A log that cannot be read leaves the store's words.
