@@ -20,6 +20,7 @@ mod pr_watch;
 mod progress;
 mod pty;
 mod questions;
+mod reexec;
 mod render;
 mod review_agent;
 mod sessions;
@@ -358,6 +359,8 @@ struct Desk {
     /// Items whose reply was read in this session, the latest first: they
     /// lead the read rows of their box until lazygtd restarts.
     read_order: Vec<i64>,
+    /// The last key, click or paste, to replace the TUI only when idle.
+    last_input: Option<Instant>,
     today: String,
     questions: Vec<questions::Question>,
     profile_path: Option<PathBuf>,
@@ -457,6 +460,7 @@ impl Desk {
             spin: 0,
             reading: None,
             read_order: Vec::new(),
+            last_input: None,
             today: String::new(),
             questions: Vec::new(),
             profile_path: None,
@@ -2387,6 +2391,67 @@ impl Desk {
         }
     }
 
+    /// Whether the TUI may be replaced now without cutting into what the
+    /// user does: the plain desk, no popup, field, terminal or send under
+    /// way, and no key or click for `reexec::IDLE`.
+    fn quiet(&self, now: Instant) -> bool {
+        self.mode == Mode::Desk
+            && self.terminal.is_none()
+            && self.outgoing.is_none()
+            && self.mock_due.is_empty()
+            && self.pending_no.is_none()
+            && self.press.is_none()
+            && self.edit_request.is_none()
+            && self.run_request.is_none()
+            && self
+                .last_input
+                .is_none_or(|at| now.saturating_duration_since(at) >= reexec::IDLE)
+    }
+
+    /// Where the user is, for the lazygtd that replaces this one.
+    fn resume_state(&self, version: &str) -> reexec::Resume {
+        reexec::Resume {
+            version: version.to_owned(),
+            selected_box: self.selected_box,
+            item: self.row_item().map(|item| item.id),
+            row: self.selected_row,
+            question: self.focused_question,
+            agents: self.agents.on,
+            agent: self.agents.who.as_ref().map(who_text),
+            detail_scroll: self.detail_scroll,
+            query: self.query.clone(),
+            mouse: self.mouse,
+            read_order: self.read_order.clone(),
+        }
+    }
+
+    /// Puts back where the user was in the lazygtd this one replaced.
+    fn apply_resume(&mut self, resume: reexec::Resume) {
+        self.query = resume.query;
+        self.read_order = resume.read_order;
+        self.mouse = resume.mouse;
+        self.selected_box = resume.selected_box % BOXES.len();
+        self.selected_row = resume.row;
+        let _ = self.reload();
+        let rows = &self.entries[self.selected_box];
+        self.selected_row = resume
+            .item
+            .and_then(|id| rows.iter().position(|item| item.id == id))
+            .unwrap_or(resume.row.min(rows.len().saturating_sub(1)));
+        if self.selected_box == NEXT
+            && let Some(id) = resume.question
+            && self.questions.iter().any(|q| q.id == id)
+        {
+            self.focus_question(Some(id));
+        }
+        if resume.agents {
+            self.agents.who = resume.agent.as_deref().and_then(who_from_text);
+            self.focus_agents();
+        }
+        self.detail_scroll = resume.detail_scroll;
+        self.status = format!("lazygtd を {} に入れ替えました", resume.version);
+    }
+
     /// The unread reply open now: its item and the last unread message.
     fn open_reply(&self) -> Option<(i64, i64)> {
         if self.agents.on {
@@ -3286,6 +3351,25 @@ n / Esc: 拒否　c: 実行を中断"
     }
 }
 
+/// An agent of the Agents pane as text, to hand to the next lazygtd.
+fn who_text(who: &agent_pane::Who) -> String {
+    match who {
+        agent_pane::Who::Orchestrator => "orchestrator".into(),
+        agent_pane::Who::Run => "run".into(),
+        agent_pane::Who::Worker(name) => format!("worker:{name}"),
+    }
+}
+
+fn who_from_text(text: &str) -> Option<agent_pane::Who> {
+    match text {
+        "orchestrator" => Some(agent_pane::Who::Orchestrator),
+        "run" => Some(agent_pane::Who::Run),
+        _ => text
+            .strip_prefix("worker:")
+            .map(|name| agent_pane::Who::Worker(name.to_owned())),
+    }
+}
+
 /// Who a message from "エージェントへ" goes to: the worker named on the first
 /// line of the instructions (`worker: NAME`), else the orchestrator.
 fn recipient(item: &Item) -> String {
@@ -4145,6 +4229,45 @@ fn aside<T>(
     Ok(result)
 }
 
+/// Runs the lazygtd at `path` in place of this process, with the same
+/// arguments and `resume` for where the user was. Returns only when that
+/// failed, with the terminal taken back.
+#[cfg(unix)]
+fn replace_tui(
+    terminal: &mut ratatui::DefaultTerminal,
+    bracketed: bool,
+    mouse: bool,
+    path: &std::path::Path,
+    resume: &reexec::Resume,
+) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    let json = match serde_json::to_string(resume) {
+        Ok(json) => json,
+        Err(e) => return io::Error::other(e),
+    };
+    let run = || {
+        std::process::Command::new(path)
+            .args(reexec::args())
+            .env(reexec::RESUME_ENV, json)
+            .exec()
+    };
+    match aside(terminal, bracketed, mouse, run) {
+        Ok(error) | Err(error) => error,
+    }
+}
+
+/// Windows has no exec: the user reopens lazygtd to switch.
+#[cfg(not(unix))]
+fn replace_tui(
+    _terminal: &mut ratatui::DefaultTerminal,
+    _bracketed: bool,
+    _mouse: bool,
+    _path: &std::path::Path,
+    _resume: &reexec::Resume,
+) -> io::Error {
+    io::Error::from(io::ErrorKind::Unsupported)
+}
+
 /// Waits for input while the floating terminal is open, up to the next
 /// redraw. False when its screen changed first, or nothing happened.
 fn wait_beside_terminal(desk: &mut Desk) -> io::Result<bool> {
@@ -4175,6 +4298,13 @@ fn tui(
     desk.pr_watcher = extras.watcher;
     desk.review_settings = extras.review;
     desk.agent_watch = extras.agents;
+    if let Some(resume) = reexec::resume() {
+        desk.apply_resume(resume);
+    }
+    // A newer lazygtd put in place of this one replaces it once idle.
+    let mut watcher = env::current_exe()
+        .ok()
+        .map(|path| reexec::Watcher::new(path, update::version_label()));
     let mut terminal = ratatui::try_init()?;
     let bracketed = execute!(io::stdout(), EnableBracketedPaste).is_ok();
     // Leave the shell without mouse reporting even after a panic.
@@ -4218,9 +4348,27 @@ fn tui(
                 {
                     desk.status = format!("Refresh failed: {e}");
                 }
+                let now = Instant::now();
+                if let Some(watcher) = watcher.as_mut()
+                    && let Some(version) =
+                        watcher.poll(now, reexec::probe_version).map(str::to_owned)
+                    && desk.quiet(now)
+                {
+                    let resume = desk.resume_state(&version);
+                    // Returns only when the new lazygtd could not be run.
+                    let error =
+                        replace_tui(&mut terminal, bracketed, mouse, watcher.path(), &resume);
+                    watcher.failed();
+                    desk.status = if cfg!(unix) {
+                        format!("lazygtd {version} に入れ替えられませんでした: {error}")
+                    } else {
+                        format!("新しい版 {version} が入りました。開き直すと切り替わります")
+                    };
+                }
                 continue;
             }
             let input = event::read()?;
+            desk.last_input = Some(Instant::now());
             if let Event::Paste(text) = input {
                 desk.paste(&text);
                 continue;
@@ -4292,6 +4440,7 @@ fn tui(
 }
 
 fn main() -> ExitCode {
+    reexec::take_env();
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let Err(e) = cli::run(&args) {
         eprintln!("lazygtd: {e}");
@@ -5329,6 +5478,81 @@ mod tests {
             "{picked}: {}",
             rows.join("\n")
         );
+    }
+
+    #[test]
+    fn the_tui_is_replaced_only_while_the_user_is_idle_on_the_plain_desk() {
+        let mut desk = Desk::demo();
+        let t0 = Instant::now();
+        assert!(desk.quiet(t0), "nothing typed yet");
+        desk.last_input = Some(t0);
+        assert!(!desk.quiet(t0 + Duration::from_secs(4)));
+        assert!(desk.quiet(t0 + reexec::IDLE));
+        // A field or popup open waits, however long it has been.
+        press(&mut desk, '2');
+        desk.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(desk.mode, Mode::Compose(..)));
+        assert!(!desk.quiet(t0 + Duration::from_secs(60)));
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        assert!(desk.mode == Mode::Desk);
+        assert!(desk.quiet(t0 + Duration::from_secs(60)));
+        press(&mut desk, '?');
+        assert!(!desk.quiet(t0 + Duration::from_secs(60)));
+        press(&mut desk, 'q');
+        // The first n of a question waits for the second.
+        desk.pending_no = Some(1);
+        assert!(!desk.quiet(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn the_next_lazygtd_puts_back_the_box_item_pane_and_scroll() {
+        let mut desk = Desk::demo();
+        press(&mut desk, '3');
+        press(&mut desk, 'j');
+        let item = desk.row_item().unwrap().id;
+        desk.detail_scroll = 3;
+        desk.read_order = vec![5, 4];
+        let resume = desk.resume_state("9.9.9+main.synthetic");
+        assert_eq!(resume.item, Some(item));
+        assert!(!resume.agents);
+
+        let mut next = Desk::demo();
+        next.apply_resume(resume);
+        assert_eq!(next.selected_box, desk.selected_box);
+        assert_eq!(next.row_item().map(|i| i.id), Some(item));
+        assert_eq!(next.detail_scroll, 3);
+        assert_eq!(next.read_order, [5, 4]);
+        assert_eq!(
+            next.status,
+            "lazygtd を 9.9.9+main.synthetic に入れ替えました"
+        );
+
+        // The Agents pane, on the agent it was on: both desks have the same
+        // words waiting for the orchestrator.
+        let ask = |desk: &mut Desk| {
+            let it = desk.store.show(item).unwrap();
+            desk.store
+                .send_message(it.id, it.revision, "Please look", "user")
+                .unwrap();
+            desk.reload().unwrap();
+        };
+        ask(&mut desk);
+        press(&mut desk, '0');
+        assert!(desk.agents.on);
+        let who = desk.agents.who.clone();
+        assert!(who.is_some());
+        let mut next = Desk::demo();
+        ask(&mut next);
+        next.apply_resume(desk.resume_state("9.9.9"));
+        assert!(next.agents.on);
+        assert_eq!(next.agents.who, who);
+        for who in [
+            agent_pane::Who::Orchestrator,
+            agent_pane::Who::Run,
+            agent_pane::Who::Worker("impl-x".into()),
+        ] {
+            assert_eq!(who_from_text(&who_text(&who)), Some(who));
+        }
     }
 
     #[test]

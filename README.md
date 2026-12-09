@@ -38,6 +38,14 @@ installs it to `~/.local/bin/lazygtd`. Such a build prints
 `<version>+main.<commit>` for `--version` and skips the startup release
 check; `lazygtd update` switches it back to the newest release.
 
+A running TUI notices when another lazygtd version is put in place of its
+executable (by either of these). It waits until you are on the plain desk
+with no popup, field, terminal or send open and have left the keys and mouse
+alone for five seconds, then runs the new one with the same arguments, back
+on the same box, item, Agents pane focus and Details scroll, and says
+`lazygtd を <version> に入れ替えました` at the bottom. Windows, which cannot
+replace a running process this way, only says that the new version is there.
+
 ## Profiles and commands
 
 - `--demo` loads 46 synthetic Japanese sample tasks covering six visible boxes into an in-memory SQLite database.
