@@ -1836,8 +1836,9 @@ impl Desk {
             self.confirm_send(id);
         } else {
             // The orchestrator's watcher forwards it and marks it delivered.
-            self.status =
-                format!("{to}へ送りました。印が ◌ 受け取り待ち → ⠋ 対応中 → ● 返事 と変わります");
+            self.status = format!(
+                "{to}へ送りました。印が ◌ 受け取り待ち → ⠋ 対応中 と変わり、返事が届くと行が緑になります"
+            );
         }
     }
 
@@ -2559,7 +2560,7 @@ impl Desk {
                         {
                             review.badge()
                         } else {
-                            handling(item).map_or("", |h| h.mark(self.spin))
+                            list_mark(item, self.spin)
                         },
                         // Next Actions holds only the user's turns, so it needs no owner.
                         if i != NEXT && (item.assignee == "agent" || item.agent_turn) {
@@ -2569,13 +2570,10 @@ impl Desk {
                         },
                         format_task(item, i, &self.today)
                     ))
-                    .style(
-                        if lit && focused.is_none() && row == self.selected_row {
-                            SELECTED
-                        } else {
-                            BASE
-                        },
-                    )
+                    .style(row_style(
+                        item,
+                        lit && focused.is_none() && row == self.selected_row,
+                    ))
                 });
             let live = live.map(|row| ListItem::new(row).style(question_style));
             let items = live
@@ -3320,6 +3318,28 @@ fn handling(item: &Item) -> Option<Handling> {
         Some(Handling::Working)
     } else {
         None
+    }
+}
+
+/// The mark before a row in the boxes. An unread reply shows as the row's
+/// green text (`row_style`), not as a mark; a queued or running turn keeps its
+/// mark.
+fn list_mark(item: &Item, spin: usize) -> &'static str {
+    match handling(item) {
+        None | Some(Handling::Replied) => "",
+        Some(h) => h.mark(spin),
+    }
+}
+
+/// How a row in the boxes is drawn. An unread agent reply turns the text
+/// green, and the cursor on it turns green, so the row stays green-marked
+/// while it is picked; it goes back to plain once the reply is read.
+fn row_style(item: &Item, picked: bool) -> Style {
+    match (item.unread_reply, picked) {
+        (false, false) => BASE,
+        (false, true) => SELECTED,
+        (true, false) => Style::new().fg(GREEN).bg(BG),
+        (true, true) => Style::new().fg(BG).bg(GREEN),
     }
 }
 
@@ -5123,6 +5143,69 @@ mod tests {
             .send_message(item.id, item.revision, "One more", "user")
             .unwrap();
         assert_eq!(handling(&item), Some(Handling::Queued));
+    }
+
+    #[test]
+    fn an_unread_reply_turns_the_row_green_instead_of_a_mark() {
+        let mut store = Sqlite::demo().unwrap();
+        let plain = store.add_with_body("Synthetic plain", "", "user").unwrap();
+        store
+            .move_to(plain.id, plain.revision, "next", "user")
+            .unwrap();
+        let replied = store
+            .add_with_body("Synthetic replied", "", "user")
+            .unwrap();
+        let replied = store
+            .move_to(replied.id, replied.revision, "next", "user")
+            .unwrap();
+        let replied = store
+            .reply(replied.id, replied.revision, "Done", "agent")
+            .unwrap();
+        assert!(replied.unread_reply);
+        assert_eq!(list_mark(&replied, 0), "");
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        let row_of = |desk: &Desk, id| {
+            desk.entries[NEXT]
+                .iter()
+                .position(|i| i.id == id)
+                .expect("both are the user's turn")
+        };
+        // The color of the first letter of a title in the boxes, the left
+        // side of the screen (Details on the right repeats the picked title).
+        let color = |desk: &mut Desk, title: &str| {
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            term.draw(|frame| desk.draw(frame)).unwrap();
+            let b = term.backend().buffer();
+            let lines = view(desk, 120, 40);
+            let (y, x) = lines
+                .iter()
+                .enumerate()
+                .find_map(|(y, line)| {
+                    let x = line[..line.find(title)?].chars().count();
+                    assert!(!line.contains("● "), "{line}");
+                    (x < 50).then_some((y, x))
+                })
+                .expect("the title is in a box");
+            let (x, y) = (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
+            let cell = &b[(x, y)];
+            (cell.fg, cell.bg)
+        };
+
+        desk.selected_row = row_of(&desk, plain.id);
+        assert_eq!(color(&mut desk, "Synthetic replied"), (GREEN, BG));
+        assert_eq!(color(&mut desk, "Synthetic plain"), (BG, TEXT));
+        desk.selected_row = row_of(&desk, replied.id);
+        // The cursor on an unread row stays green, filled.
+        assert_eq!(color(&mut desk, "Synthetic replied"), (BG, GREEN));
+        assert_eq!(color(&mut desk, "Synthetic plain"), (TEXT, BG));
+        // Words written after the reply keep their mark on the green row.
+        let replied = desk
+            .store
+            .send_message(replied.id, replied.revision, "One more", "user")
+            .unwrap();
+        assert_eq!(list_mark(&replied, 0), "◌ ");
+        assert_eq!(row_style(&replied, false), Style::new().fg(GREEN).bg(BG));
     }
 
     #[test]
