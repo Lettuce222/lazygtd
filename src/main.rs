@@ -2461,7 +2461,7 @@ impl Desk {
             Layout::horizontal([Constraint::Percentage(42), Constraint::Fill(1)]).areas(board);
         let [detail, compose] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).areas(right);
-        let (pane, slots) = sidebar_slots(sidebar, self.selected_box, self.agents.on);
+        let (pane, slots) = sidebar_slots(sidebar, self.selected_box);
         self.draw_agents(f, pane);
         for (i, rect) in slots.into_iter().enumerate() {
             self.hits.boxes[i] = rect;
@@ -3744,9 +3744,10 @@ fn sidebar_collapsed(index: usize, selected: usize) -> bool {
 }
 
 /// The Agents pane on top, then one slot per box. Waiting For and the Agents
-/// pane each take half the height of an open box (the pane a whole one while
-/// it has the focus, `agents`); a collapsed box keeps only its border.
-fn sidebar_slots(sidebar: Rect, selected: usize, agents: bool) -> (Rect, [Rect; BOXES.len()]) {
+/// pane each take half the height of an open box, whether or not the pane has
+/// the focus (it scrolls to the picked agent); a collapsed box keeps only its
+/// border.
+fn sidebar_slots(sidebar: Rect, selected: usize) -> (Rect, [Rect; BOXES.len()]) {
     let collapsed = (0..BOXES.len())
         .filter(|&i| sidebar_collapsed(i, selected))
         .count() as u16;
@@ -3754,7 +3755,7 @@ fn sidebar_slots(sidebar: Rect, selected: usize, agents: bool) -> (Rect, [Rect; 
     let room = sidebar.height - collapsed * header_height;
     // Weights in half boxes: the pane first, then the boxes in order.
     let weight = |slot: usize| match slot {
-        0 => 1 + u16::from(agents),
+        0 => 1,
         _ if sidebar_collapsed(slot - 1, selected) => 0,
         _ if slot - 1 == WAITING => 1,
         _ => 2,
@@ -4551,7 +4552,7 @@ mod tests {
 
         let read = |desk: &mut Desk, i: usize| {
             let frame = view(desk, 100, 40);
-            let rect = sidebar_slots(Rect::new(0, 0, 42, 38), desk.selected_box, false).1[i];
+            let rect = sidebar_slots(Rect::new(0, 0, 42, 38), desk.selected_box).1[i];
             let line = |y| frame[y as usize].chars().take(42).collect::<String>();
             // The counter must be flush right on the bottom border.
             assert!(line(rect.bottom() - 1).ends_with(" ┘"));
@@ -5246,9 +5247,66 @@ mod tests {
             );
         };
         one_line(&mut desk);
+        let unfocused = desk.hits.agents;
         press(&mut desk, '0');
         assert!(desk.agents.on);
         one_line(&mut desk);
+        // The focus does not make the pane taller.
+        assert_eq!(desk.hits.agents, unfocused);
+    }
+
+    #[test]
+    fn the_agents_pane_keeps_its_height_and_scrolls_to_the_picked_agent() {
+        let mut store = Sqlite::demo().unwrap();
+        let names: Vec<String> = (1..=8).map(|n| format!("impl-synthetic-{n}")).collect();
+        for name in &names {
+            let item = store.add_with_body("Synthetic held", "", "user").unwrap();
+            let item = store
+                .instruct(item.id, item.revision, &format!("worker: {name}"), "user")
+                .unwrap();
+            store
+                .send_message(item.id, item.revision, "Please look", "user")
+                .unwrap();
+        }
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        let pane_rows = |desk: &mut Desk| {
+            let screen = view_text(desk, 140, 42);
+            let pane = desk.hits.agents;
+            screen[usize::from(pane.y + 1)..usize::from(pane.y + pane.height - 1)].to_vec()
+        };
+        let before = pane_rows(&mut desk);
+        let unfocused = desk.hits.agents;
+        // More agents than fit: the pane is no taller once focused.
+        assert!(
+            usize::from(unfocused.height) - 2 < names.len(),
+            "{unfocused:?}"
+        );
+        press(&mut desk, '0');
+        pane_rows(&mut desk);
+        assert_eq!(desk.hits.agents, unfocused);
+        assert!(before.iter().all(|row| !row.contains(&names[7])));
+        // Picking down to the last agent scrolls it into view.
+        let count = desk.agent_rows().len();
+        for _ in 1..count {
+            press(&mut desk, 'j');
+        }
+        let at = desk
+            .agent_rows()
+            .iter()
+            .position(|row| Some(&row.who) == desk.agents.who.as_ref());
+        assert_eq!(at, Some(count - 1));
+        // The last agent is below what the pane shows from the top.
+        assert!(count > usize::from(unfocused.height) - 2);
+        let Some(agent_pane::Who::Worker(picked)) = desk.agents.who.clone() else {
+            panic!("a worker is picked: {:?}", desk.agents.who);
+        };
+        let rows = pane_rows(&mut desk);
+        assert_eq!(desk.hits.agents, unfocused);
+        assert!(
+            rows.iter().any(|row| row.contains(&format!("{picked} #"))),
+            "{picked}: {}",
+            rows.join("\n")
+        );
     }
 
     #[test]
