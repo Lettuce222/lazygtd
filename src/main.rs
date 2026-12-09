@@ -1160,7 +1160,7 @@ impl Desk {
             }
             Mode::Steps(id, row) => {
                 let steps = self.store.steps(*id).unwrap_or_default();
-                let (from, lines) = step_lines(&steps, *row);
+                let (from, lines) = step_lines(&steps, *row, step_rows(inner.height));
                 if let Some(line) = wrapped_line(&lines, inner.width, dy) {
                     *row = from + line;
                 }
@@ -3020,19 +3020,22 @@ impl Desk {
                 self.hits.field = Some(field);
             }
             Mode::Steps(id, row) => {
+                // As large as the other large popups, shrunk to fit a small
+                // terminal; the steps take what the keys leave.
+                let rect = popup_rect_sized(area, LARGE_POPUP.0, LARGE_POPUP.1);
                 let steps = self.store.steps(*id).unwrap_or_default();
-                let lines = step_lines(&steps, *row).1.join("\n");
-                {
-                    self.hits.popup = Some(popup(
-                        f,
-                        area,
-                        "プロジェクトのステップ",
-                        format!(
-                            "{lines}\n\nc: 作る　a: 既存IDを追加　d: 外す　x: 完了\nJ/K: 順序　j/k: 選択　Esc: 戻る"
-                        ),
-                        16,
-                    ));
-                }
+                let rows = step_rows(Block::bordered().inner(rect).height);
+                let lines = step_lines(&steps, *row, rows).1.join("\n");
+                clear_popup(f, rect);
+                f.render_widget(
+                    Paragraph::new(format!(
+                        "{lines}\n\nc: 作る　a: 既存IDを追加　d: 外す　x: 完了\nJ/K: 順序　j/k: 選択　Esc: 戻る"
+                    ))
+                    .block(Block::bordered().title("プロジェクトのステップ"))
+                    .wrap(Wrap { trim: false }),
+                    rect,
+                );
+                self.hits.popup = Some(rect);
             }
             Mode::StepInput(_, _, existing, draft) => {
                 let (rect, field) = editor_popup(
@@ -3596,15 +3599,26 @@ fn detail_position(scroll: u16, rows: u16, lines: usize, room: u16, keys: &str) 
     }
 }
 
-/// The steps the steps popup lists around the selected `row`: the index of
-/// the first one and a line for each.
-fn step_lines(steps: &[planning::Step], row: usize) -> (usize, Vec<String>) {
-    let from = row.saturating_sub(6).min(steps.len().saturating_sub(1));
+/// The rows of the steps popup's inner height left for the steps, below
+/// which a blank line and the two lines of keys go.
+fn step_rows(inner_height: u16) -> usize {
+    usize::from(inner_height.saturating_sub(3)).max(1)
+}
+
+/// The steps the steps popup lists around the selected `row`, `rows` of them
+/// at most: the index of the first one and a line for each. The list scrolls
+/// to keep two steps below the selected one in view while there are more.
+fn step_lines(steps: &[planning::Step], row: usize, rows: usize) -> (usize, Vec<String>) {
+    let rows = rows.max(1);
+    let from = (row + 3)
+        .saturating_sub(rows)
+        .min(steps.len().saturating_sub(rows))
+        .min(row);
     let lines = steps
         .iter()
         .enumerate()
         .skip(from)
-        .take(9)
+        .take(rows)
         .map(|(i, s)| {
             let mark = if i == row { ">" } else { " " };
             format!("{mark} [{}] #{} {}", s.state, s.id, s.title)
@@ -5139,6 +5153,71 @@ mod tests {
             .send_message(item.id, item.revision, "One more", "user")
             .unwrap();
         assert_eq!(handling(&item), Some(Handling::Queued));
+    }
+
+    #[test]
+    fn the_steps_popup_is_large_fits_a_small_terminal_and_scrolls() {
+        let mut store = Sqlite::demo().unwrap();
+        let project = store
+            .add_with_body("Synthetic project", "", "user")
+            .unwrap();
+        let mut project = store
+            .move_to(project.id, project.revision, "projects", "user")
+            .unwrap();
+        for n in 1..=40 {
+            project = store
+                .add_step(
+                    project.id,
+                    project.revision,
+                    &format!("Synthetic step {n}"),
+                    "",
+                    "user",
+                )
+                .unwrap();
+        }
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(display_box("projects"));
+        desk.selected_row = desk.entries[desk.selected_box]
+            .iter()
+            .position(|i| i.id == project.id)
+            .unwrap();
+        press(&mut desk, 'p');
+        assert!(matches!(desk.mode, Mode::Steps(..)));
+        let shown = |screen: &[String], n: usize| {
+            screen
+                .iter()
+                .any(|line| line.contains(&format!("Synthetic step {n} ")))
+        };
+
+        // A large terminal: as large as the other large popups, and the
+        // steps fill what the keys leave (33 rows: 2 borders, 3 for keys).
+        let screen = view_text(&mut desk, 140, 42);
+        let popup = desk.hits.popup.unwrap();
+        assert_eq!((popup.width, popup.height), LARGE_POPUP);
+        assert!(
+            shown(&screen, 1) && shown(&screen, 28),
+            "{}",
+            screen.join("\n")
+        );
+        assert!(!shown(&screen, 29), "{}", screen.join("\n"));
+        assert!(screen.iter().any(|l| l.contains("Esc: 戻る")));
+
+        // The smallest terminal: the popup shrinks inside it, and moving
+        // down scrolls the list with the keys still in view.
+        let (width, height) = (MIN_WIDTH, MIN_HEIGHT);
+        view_text(&mut desk, width, height);
+        let popup = desk.hits.popup.unwrap();
+        assert!(popup.width <= width && popup.height <= height, "{popup:?}");
+        for _ in 0..39 {
+            press(&mut desk, 'j');
+        }
+        let screen = view_text(&mut desk, width, height);
+        let last = screen
+            .iter()
+            .find(|line| line.contains("> [") && line.contains("Synthetic step 40"));
+        assert!(last.is_some(), "{}", screen.join("\n"));
+        assert!(!shown(&screen, 1), "{}", screen.join("\n"));
+        assert!(screen.iter().any(|l| l.contains("Esc: 戻る")));
     }
 
     #[test]
