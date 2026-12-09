@@ -2410,18 +2410,14 @@ impl Desk {
             .title_bottom(Line::from(footer).right_aligned());
         self.hits.agents = rect;
         let now = unix_now();
-        // Two lines per agent when they all fit, so a long session name
-        // does not push out what it does; else one line each.
+        // One line per agent, focused or not, like the rows of the boxes;
+        // Details shows the picked agent in full.
         let capacity = usize::from(rect.height.saturating_sub(2));
-        let two = capacity >= rows.len() * 2;
         let picked = rows
             .iter()
             .position(|row| self.agents.on && Some(&row.who) == self.agents.who.as_ref());
-        // One line each may not fit; keep the picked one in view.
-        let offset = match picked {
-            Some(at) if !two => (at + 1).saturating_sub(capacity),
-            _ => 0,
-        };
+        // Not all may fit; keep the picked one in view.
+        let offset = picked.map_or(0, |at| (at + 1).saturating_sub(capacity));
         let mut lines = Vec::new();
         self.hits.agent_rows.clear();
         for (i, row) in rows.iter().enumerate().skip(offset) {
@@ -2433,15 +2429,8 @@ impl Desk {
             } else {
                 BASE
             };
-            let texts = if two {
-                vec![head, format!("  {doing}")]
-            } else {
-                vec![format!("{head} · {doing}")]
-            };
-            for text in texts {
-                self.hits.agent_rows.push(row.who.clone());
-                lines.push(ListItem::new(text).style(style));
-            }
+            self.hits.agent_rows.push(row.who.clone());
+            lines.push(ListItem::new(format!("{head} · {doing}")).style(style));
         }
         if rows.is_empty() {
             lines.push(ListItem::new("動いているエージェントはいません").style(DIM));
@@ -5153,6 +5142,37 @@ mod tests {
     }
 
     #[test]
+    fn the_agents_pane_shows_one_line_per_agent_focused_or_not() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store.add_with_body("Synthetic ask", "", "user").unwrap();
+        // The orchestrator has words it has not picked up yet: one agent,
+        // so two lines would fit in the pane, focused or not.
+        store
+            .send_message(item.id, item.revision, "Please look", "user")
+            .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        let one_line = |desk: &mut Desk| {
+            let screen = view_text(desk, 140, 42);
+            let row = screen
+                .iter()
+                .find(|line| line.contains("窓口 #"))
+                .expect("the orchestrator is in the Agents pane");
+            assert!(row.contains(" · 受け取り待ち · "), "{row}");
+            assert!(
+                !screen
+                    .iter()
+                    .any(|line| line.starts_with("│  受け取り待ち")),
+                "{}",
+                screen.join("\n")
+            );
+        };
+        one_line(&mut desk);
+        press(&mut desk, '0');
+        assert!(desk.agents.on);
+        one_line(&mut desk);
+    }
+
+    #[test]
     fn an_unread_reply_comes_first_in_its_box_and_the_cursor_stays() {
         let mut store = Sqlite::demo().unwrap();
         let mut add = |title: &str| {
@@ -6518,7 +6538,7 @@ mod tests {
         let text = pane(&mut desk);
         assert!(
             text.contains(&format!("◌ impl-synthetic #{}", item.id))
-                && text.contains("  窓口の届け待ち · Synthetic ask"),
+                && text.contains(" · 窓口の届け待ち · Synthetic ask"),
             "{text}"
         );
 
@@ -6529,7 +6549,7 @@ mod tests {
         desk.reload().unwrap();
         let text = pane(&mut desk);
         assert!(
-            text.contains(&format!("impl-synthetic #{}", item.id)) && text.contains("  届けて"),
+            text.contains(&format!("impl-synthetic #{}", item.id)) && text.contains(" · 届けて"),
             "{text}"
         );
         assert!(text.contains("1 件動作中"), "{text}");
@@ -6554,7 +6574,7 @@ mod tests {
         ]));
         let text = pane(&mut desk);
         assert!(
-            text.contains("  Synthetic step（1/2） · Synthetic ask"),
+            text.contains(" · Synthetic step（1/2） · Synthetic ask"),
             "{text}"
         );
         // The goal of the worker's task list says what it was given to do.
@@ -6563,7 +6583,7 @@ mod tests {
         }
         let text = pane(&mut desk);
         assert!(
-            text.contains("  Synthetic step（1/2） · Synthetic goal"),
+            text.contains(" · Synthetic step（1/2） · Synthetic goal"),
             "{text}"
         );
         if let Some(Ok(list)) = desk.agent_list.as_mut() {
