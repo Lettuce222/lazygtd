@@ -206,7 +206,8 @@ orchestrator (`窓口`), each worker bound to an item (the first line of the
 item's directions is `worker: <session name>`) that holds your words, waits for
 them or runs, and lazygtd's own runs. A row names the item and what the agent
 does now (`⠋ impl-x #52 · 届けて2分 · 題名`).
-`0` (or a click on a row) gives the pane the focus: `j`/`k` pick an agent, and
+`0` (or a click on a row) gives the pane the focus: `j`/`k` pick an agent (the
+pane keeps its height and scrolls to the one picked, one line each), and
 Details shows the conversation with it, drawn like an item's, ending with what
 it does now. `Enter` writes to it, `g` (or a second click) opens its item, and
 `Esc` goes back to the box. The conversation joins two sources by time: the
