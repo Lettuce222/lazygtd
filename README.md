@@ -220,8 +220,8 @@ them or runs, and lazygtd's own runs. A row names the item and what the agent
 does now (`⠋ impl-x #52 · 届けて2分 · 題名`).
 `0` (or a click on a row) gives the pane the focus: `j`/`k` pick an agent (the
 pane keeps its height and scrolls to the one picked, one line each), and
-Details shows the conversation with it, drawn like an item's, ending with what
-it does now. `Enter` writes to it, `g` (or a second click) opens its item, and
+Details shows the conversation with it, drawn like an item's but oldest first,
+opening at its end on what it does now and following what is said. `Enter` writes to it, `g` (or a second click) opens its item, and
 `Esc` goes back to the box. The conversation joins two sources by time: the
 item's messages in the database, with `◌`, `⠋` and `●` for where your words
 stand, and, with `--watch-agents`, the end of the session's Claude Code
@@ -239,7 +239,9 @@ busy and the step each is on (`⠋ impl-x #52 · 実装する（2/4） · ゴー
 its Claude Code task list; the goal in its tasks' `metadata.goal` (what the
 worker was given to do) takes the title's place when it has one. A slow or failing listing never holds the screen;
 the pane then says `一覧を読めません` and keeps the database's rows. In the
-conversation at the end of Details, your words sit on a raised background behind
+conversation at the end of an item's Details (`エージェントとの会話（新しい順）`,
+newest first, so the latest reply is at its top below the item's body), your
+words sit on a raised background behind
 a thick blue `▌`, and the agent's behind a thin green `│`, so the turns stand
 apart at a glance. In the TUI, `a` switches assignee and `i` saves
 directions without sending anything. Try `lazygtd --demo`, press `4`, select the

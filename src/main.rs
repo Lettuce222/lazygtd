@@ -2778,7 +2778,7 @@ impl Desk {
                     ));
                 }
                 if !messages.is_empty() {
-                    summary.push_str("\n\n## エージェントとの会話");
+                    summary.push_str("\n\n## エージェントとの会話（新しい順）");
                 }
                 (summary, messages)
             },
@@ -2815,10 +2815,14 @@ impl Desk {
         let (title, turns) = match agent {
             Some(agent) => (agent.title, agent.turns),
             None if self.agents.on => ("動いているエージェントはいません".into(), Vec::new()),
+            // An item's conversation, newest first: the latest reply is at
+            // the top when it opens. (An agent's log opens at its end and
+            // follows what is said, oldest first, like a terminal.)
             None => (
                 title,
                 messages
                     .iter()
+                    .rev()
                     .map(|m| (m.role != "agent", speaker(m), m.body.clone()))
                     .collect(),
             ),
@@ -3571,7 +3575,7 @@ fn handling_detail(
             }
         }
         Handling::Replied => {
-            "## ● 返事が届いています\n下の「エージェントとの会話」の最後を読んでください。"
+            "## ● 返事が届いています\n下の「エージェントとの会話」の先頭（いちばん新しいもの）を読んでください。"
                 .to_owned()
         }
     })
@@ -5553,6 +5557,62 @@ mod tests {
         ] {
             assert_eq!(who_from_text(&who_text(&who)), Some(who));
         }
+    }
+
+    #[test]
+    fn an_items_conversation_shows_the_newest_first_below_its_body() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store
+            .add_with_body("Synthetic talk", "Synthetic body text", "user")
+            .unwrap();
+        let item = store
+            .move_to(item.id, item.revision, "next", "user")
+            .unwrap();
+        let mut item = item;
+        for (body, actor) in [
+            ("Synthetic ask one", "user"),
+            ("Synthetic reply one", "agent"),
+            ("Synthetic ask two", "user"),
+            ("Synthetic reply two", "agent"),
+        ] {
+            item = if actor == "agent" {
+                store.reply(item.id, item.revision, body, actor).unwrap()
+            } else {
+                store
+                    .send_message(item.id, item.revision, body, actor)
+                    .unwrap()
+            };
+        }
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        desk.selected_row = desk.entries[NEXT]
+            .iter()
+            .position(|i| i.id == item.id)
+            .expect("an unread reply is the user's turn");
+        let screen = view_text(&mut desk, 160, 60);
+        let at = |text: &str| {
+            screen
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("{text}: {}", screen.join("\n")))
+        };
+        // The body and the heading stay above the conversation.
+        assert!(at("Synthetic body text") < at("エージェントとの会話（新しい順）"));
+        assert!(at("エージェントとの会話（新しい順）") < at("Synthetic reply two"));
+        assert!(at("Synthetic reply two") < at("Synthetic ask two"));
+        assert!(at("Synthetic ask two") < at("Synthetic reply one"));
+        assert!(at("Synthetic reply one") < at("Synthetic ask one"));
+        // It opens at the top, where the latest reply is.
+        assert_eq!(desk.detail_scroll, 0);
+
+        // Reading still goes by moving off it after READ_AFTER.
+        let t0 = Instant::now();
+        desk.observe_read(t0);
+        desk.observe_read(t0 + Duration::from_secs(30));
+        assert!(desk.store.show(item.id).unwrap().unread_reply);
+        desk.select(INBOX);
+        desk.observe_read(t0 + Duration::from_secs(31));
+        assert!(!desk.store.show(item.id).unwrap().unread_reply);
     }
 
     #[test]
