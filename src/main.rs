@@ -293,7 +293,9 @@ impl DetailText {
         scroll: u16,
         (x, y): (u16, u16),
     ) -> Option<render::Target> {
-        if x >= width || y >= height || self.question.is_some() {
+        // A question's own lines are never tagged; the task shown below it
+        // keeps its links and code clickable.
+        if x >= width || y >= height {
             return None;
         }
         let mut links = render::Links::tagging();
@@ -317,10 +319,18 @@ impl DetailText {
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         ratatui::widgets::Widget::render(paragraph, area, &mut buffer);
         // Rows of the conversation start with a bar two cells wide.
-        let bars_from = if self.question.is_none() && !self.turns.is_empty() {
-            Paragraph::new(render::markdown(&self.title, width))
+        // Below a question: its rows, a blank one and the rule.
+        let above = self.question.as_ref().map_or(0, |lines| {
+            Paragraph::new(lines.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(width.max(1))
+                + 2
+        });
+        let bars_from = if !self.turns.is_empty() {
+            above
+                + Paragraph::new(render::markdown(&self.title, width))
+                    .wrap(Wrap { trim: false })
+                    .line_count(width.max(1))
                 + 1
         } else {
             usize::MAX
@@ -6659,6 +6669,40 @@ mod tests {
             desk.link_at(at(target)).as_deref(),
             Some("file:///tmp/synthetic.md")
         );
+    }
+
+    #[test]
+    fn links_of_a_task_stay_clickable_below_a_question_asked_on_it() {
+        let mut store = Sqlite::demo().unwrap();
+        let item = store
+            .add_with_body(
+                "Synthetic asked",
+                "[memo](file:///tmp/synthetic.md)",
+                "user",
+            )
+            .unwrap();
+        store
+            .move_to(item.id, item.revision, "next", "user")
+            .unwrap();
+        let q = serde_json::json!({"kind": "worker", "title": "Which name", "body": "b",
+            "item_id": item.id,
+            "choices": [{"id": 1, "label": "A", "recommended": true},
+                        {"id": 2, "label": "B", "recommended": false}]});
+        store
+            .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+            .unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        assert!(desk.focused().is_some());
+        let screen = view(&mut desk, 120, 40);
+        let (x, y) = locate(&screen, "synthetic.md");
+        assert_eq!(
+            desk.link_at(Position::new(x, y)).as_deref(),
+            Some("file:///tmp/synthetic.md")
+        );
+        // The question's own lines open nothing.
+        let (x, y) = locate(&screen, "Which name");
+        assert_eq!(desk.link_at(Position::new(x, y)), None);
     }
 
     thread_local! {
