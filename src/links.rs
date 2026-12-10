@@ -513,6 +513,56 @@ mod tests {
         assert_eq!(cmd.program, "nvim");
     }
 
+    /// Side by side, as set up with a leaf view script: Markdown still goes
+    /// to leaf (a tmux popup, or this terminal outside tmux), a web page to
+    /// the browser.
+    #[cfg(unix)]
+    #[test]
+    fn markdown_stays_with_leaf_while_html_goes_to_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("view.py");
+        fs::write(&script, "").unwrap();
+        let md = dir.path().join("memo.md");
+        fs::write(&md, "# synthetic\n").unwrap();
+        let page = dir.path().join("memo.html");
+        fs::write(&page, "<p>synthetic</p>\n").unwrap();
+        let with_view = |tmux| Env {
+            leaf_view: LeafView::new(Some(script.clone().into()), Some("/bin/python3".into())),
+            ..env(tmux, true)
+        };
+        let leaf = [
+            "/bin/python3",
+            script.to_str().unwrap(),
+            "--editor",
+            "nvim",
+            "--",
+            "/bin/leaf",
+            md.to_str().unwrap(),
+        ];
+
+        let Ok(Plan::Background(popup)) = plan_with(&file_url(&md), &with_view(true)) else {
+            panic!("popup");
+        };
+        assert_eq!(popup.program, "tmux");
+        assert_eq!(popup.args[0], "display-popup");
+        assert_eq!(popup.args[10..], leaf);
+        let Ok(Plan::Foreground(here)) = plan_with(&file_url(&md), &with_view(false)) else {
+            panic!("foreground");
+        };
+        assert_eq!(here.program, leaf[0]);
+        assert_eq!(here.args, leaf[1..]);
+
+        for tmux in [true, false] {
+            assert_eq!(
+                plan_with(&file_url(&page), &with_view(tmux)),
+                Ok(Plan::Background(system_open(
+                    page.as_os_str(),
+                    Path::new("/")
+                )))
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_leaf_view_script_runs_leaf_for_markdown_only() {
