@@ -6,7 +6,9 @@
 //! - `file://` Markdown: `leaf --watch` when it is installed, else the editor.
 //!   `$LAZYGTD_LEAF_VIEW` may name a Python script that runs leaf instead
 //!   (to open the links inside it on a click, say).
-//! - `file://` text: the editor (`$LAZYGTD_EDITOR`, `$EDITOR`, or `nvim`),
+//! - `file://` web pages (`.html`, `.htm`): the OS opener, so the default
+//!   browser shows them.
+//! - `file://` other text: the editor (`$LAZYGTD_EDITOR`, `$EDITOR`, or `nvim`),
 //!   at the line of a `#L<n>` fragment when it is vi-like.
 //! - `file://` folders and files that are not text: the OS opener. Windows has
 //!   no execute bit, so there only well-known documents are opened and other
@@ -210,6 +212,11 @@ fn plan_with(url: &str, env: &Env) -> Result<Plan, String> {
         }
         return Ok(Plan::Background(system_open(path.as_os_str(), &env.home)));
     }
+    // A web page is for the browser, though it reads as text. One that can
+    // run stays with the editor, as before.
+    if html(&path) && !executable(&meta) {
+        return Ok(Plan::Background(system_open(path.as_os_str(), &env.home)));
+    }
     let markdown = path
         .extension()
         .and_then(OsStr::to_str)
@@ -311,6 +318,13 @@ fn document(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| TYPES.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+}
+
+/// Whether the name is of a web page (`.html`, `.htm`, any case).
+fn html(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
 /// Whether the file reads as UTF-8 text without NUL bytes. Empty is text.
@@ -467,6 +481,36 @@ mod tests {
         assert_eq!(cmd.args[0], "display-popup");
         assert_eq!(cmd.args[9], " a.rs ");
         assert_eq!(cmd.args[10..], ["nvim", "+12", "--", txt.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn web_pages_open_in_the_browser_not_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["design.html", "old.HTM", "設計 案.html"] {
+            let page = dir.path().join(name);
+            fs::write(&page, "<!doctype html><p>synthetic</p>\n").unwrap();
+            let url = format!("{}#L3", file_url(&page));
+            for tmux in [false, true] {
+                assert_eq!(
+                    plan_with(&url, &env(tmux, true)),
+                    Ok(Plan::Background(system_open(
+                        page.as_os_str(),
+                        Path::new("/")
+                    ))),
+                    "{name}"
+                );
+            }
+        }
+        // Only an existing page is opened.
+        let missing = file_url(&dir.path().join("missing.html"));
+        assert!(plan_with(&missing, &env(false, true)).is_err());
+        // Other text keeps going to the editor.
+        let near = dir.path().join("design.html.txt");
+        fs::write(&near, "<p>synthetic</p>\n").unwrap();
+        let Ok(Plan::Foreground(cmd)) = plan_with(&file_url(&near), &env(false, true)) else {
+            panic!("editor");
+        };
+        assert_eq!(cmd.program, "nvim");
     }
 
     #[cfg(unix)]

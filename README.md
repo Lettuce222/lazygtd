@@ -130,7 +130,8 @@ replace a running process this way, only says that the new version is there.
   stops looking for them, so Cmd+click does nothing), so a click on a link in
   Details opens it here: on its label or its address, for Markdown links,
   `<...>` links and bare `http(s)://` and `file://` URLs. Web pages go to the
-  OS opener (`open`, `xdg-open`). A `file://` Markdown file opens in `leaf
+  OS opener (`open`, `xdg-open`), and so does a `file://` HTML file (`.html`,
+  `.htm`), to show it in the default browser. A `file://` Markdown file opens in `leaf
   --watch` when `leaf` is on `PATH`, other text in the editor
   (`$LAZYGTD_EDITOR`, `$EDITOR`, or `nvim`, at the line of a `#L12`
   fragment), both in a 90% tmux popup inside tmux and otherwise in this
