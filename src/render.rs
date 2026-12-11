@@ -29,7 +29,7 @@ pub(crate) enum Target {
 /// any URL and code is green. A tagging pass instead gives each link and each
 /// piece of code its own colour in the same layout, so a cell of that drawing
 /// tells what was under a click.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Links {
     tagged: Option<Vec<Target>>,
     /// The text of every piece of code drawn, when asked for.
@@ -42,6 +42,10 @@ impl Links {
             tagged: Some(Vec::new()),
             codes: None,
         }
+    }
+
+    pub(crate) fn is_tagging(&self) -> bool {
+        self.tagged.is_some()
     }
 
     /// What a cell drawn by a tagging pass belongs to.
@@ -750,9 +754,102 @@ pub(crate) fn verbatim(text: &str, style: Style) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// `verbatim`, with the links in it drawn as `links` says: bare URLs, and
+/// Markdown links with their brackets still shown as written. A URL with a
+/// hidden character in it is no link.
+pub(crate) fn verbatim_links(text: &str, style: Style, links: &mut Links) -> Vec<Line<'static>> {
+    let shown = |s: &str| reveal(s).replace('\t', "    ");
+    text.split('\n')
+        .map(|line| {
+            let mut spans = Vec::new();
+            let mut plain = 0;
+            let mut at = 0;
+            while at < line.len() {
+                let rest = &line[at..];
+                let word = line[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                let found = if rest.starts_with('[') {
+                    link(rest).and_then(|(end, _, url)| {
+                        let opens = BARE_SCHEMES.iter().any(|p| url.starts_with(p));
+                        let from = rest[..end].find(&format!("]({url}"))? + 2;
+                        (opens && !url.chars().any(hidden)).then_some((end, from, url))
+                    })
+                } else if word {
+                    None
+                } else {
+                    bare_url(rest).map(|end| (end, 0, &rest[..end]))
+                };
+                let Some((end, from, url)) = found else {
+                    at += rest.chars().next().map_or(1, char::len_utf8);
+                    continue;
+                };
+                let (label, target) = links.styles(url, style);
+                for (part, style) in [
+                    (&line[plain..at], style),
+                    (&rest[..from], label),
+                    (url, target),
+                    (&rest[from + url.len()..end], label),
+                ] {
+                    if !part.is_empty() {
+                        spans.push(Span::styled(shown(part), style));
+                    }
+                }
+                at += end;
+                plain = at;
+            }
+            if plain < line.len() {
+                spans.push(Span::styled(shown(&line[plain..]), style));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_links_only_colour_what_verbatim_shows() {
+        let source = "見て [題](https://example.invalid/a_(b) \"t\")、(https://example.invalid/c).\n\
+                      [相対](a.md) \thttps://example.invalid/d\u{200B}e [x](https://example.invalid/\u{202E}f)\n\n";
+        let plain: Vec<String> = verbatim(source, Style::new()).iter().map(text).collect();
+        let drawn = verbatim_links(source, Style::new(), &mut Links::default());
+        assert_eq!(drawn.iter().map(text).collect::<Vec<_>>(), plain);
+        let mut links = Links::tagging();
+        let tagged = verbatim_links(source, Style::new(), &mut links);
+        assert_eq!(tagged.iter().map(text).collect::<Vec<_>>(), plain);
+        let found: Vec<(String, Target)> = tagged
+            .iter()
+            .flat_map(|l| &l.spans)
+            .filter_map(|s| Some((s.content.to_string(), links.target(s.style.fg?)?.clone())))
+            .collect();
+        let link = |url: &str| Target::Link(url.to_owned());
+        let first = "https://example.invalid/a_(b)";
+        assert_eq!(
+            found,
+            [
+                ("[題](".to_owned(), link(first)),
+                (first.to_owned(), link(first)),
+                (" \"t\")".to_owned(), link(first)),
+                (
+                    "https://example.invalid/c".to_owned(),
+                    link("https://example.invalid/c")
+                ),
+                // Only what is in sight before a hidden character opens.
+                (
+                    "https://example.invalid/d".to_owned(),
+                    link("https://example.invalid/d")
+                ),
+                (
+                    "https://example.invalid/".to_owned(),
+                    link("https://example.invalid/")
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn verbatim_keeps_markdown_and_reveals_hidden_characters() {

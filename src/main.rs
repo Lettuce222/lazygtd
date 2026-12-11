@@ -200,6 +200,8 @@ struct Hits {
     detail: Rect,
     /// What Details showed, to find the link under a click.
     detail_text: DetailText,
+    /// The question in the popup, to find the link under a click.
+    question: Option<QuestionText>,
     compose: Rect,
     /// The popup on top; a click outside it does nothing.
     popup: Option<Rect>,
@@ -216,10 +218,48 @@ struct DetailText {
     title: String,
     /// Per message: whether the user wrote it, who, and what.
     turns: Vec<(bool, String, String)>,
-    /// A focused question, drawn instead of an item: lines as they are.
-    question: Option<Vec<Line<'static>>>,
+    /// A focused question, drawn above its item, if any.
+    question: Option<QuestionText>,
     /// The explanation in that question, for the code in it.
     question_body: String,
+}
+
+/// A question's screen as it is drawn, and once more with each link and each
+/// piece of code in a colour of its own, to tell what was clicked.
+#[derive(Clone)]
+struct QuestionText {
+    lines: Vec<Line<'static>>,
+    tagged: Vec<Line<'static>>,
+    links: render::Links,
+    /// The question and the sha256 of the draft it shows.
+    shown: Option<(i64, String)>,
+}
+
+impl QuestionText {
+    /// What is drawn at `at` inside an `area` scrolled by `scroll` rows.
+    fn target_at(&self, area: Rect, scroll: u16, at: Position) -> Option<render::Target> {
+        let paragraph = Paragraph::new(self.tagged.clone())
+            .style(BASE)
+            .wrap(Wrap { trim: false });
+        target_under(paragraph, &self.links, area, scroll, at)
+    }
+}
+
+/// What a `paragraph` drawn with tagging `links` has at `at` inside an
+/// `area` scrolled by `scroll` rows.
+fn target_under(
+    paragraph: Paragraph<'static>,
+    links: &render::Links,
+    area: Rect,
+    scroll: u16,
+    at: Position,
+) -> Option<render::Target> {
+    if !area.contains(at) {
+        return None;
+    }
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(paragraph.scroll((scroll, 0)), area, &mut buffer);
+    links.target(buffer.cell(at)?.fg).cloned()
 }
 
 impl DetailText {
@@ -250,7 +290,12 @@ impl DetailText {
         // A focused question first, as it is; the task it was asked on (if
         // any) below a rule.
         let mut styles: Vec<Line<'static>> = Vec::new();
-        if let Some(lines) = &self.question {
+        if let Some(question) = &self.question {
+            let lines = if links.is_tagging() {
+                &question.tagged
+            } else {
+                &question.lines
+            };
             styles.extend(lines.iter().cloned());
             if self.title.is_empty() && self.turns.is_empty() {
                 return Paragraph::new(styles)
@@ -293,18 +338,14 @@ impl DetailText {
         scroll: u16,
         (x, y): (u16, u16),
     ) -> Option<render::Target> {
-        // A question's own lines are never tagged; the task shown below it
-        // keeps its links and code clickable.
-        if x >= width || y >= height {
-            return None;
-        }
-        let mut links = render::Links::tagging();
-        let paragraph = self.paragraph(width, &mut links).scroll((scroll, 0));
+        // A question's tags come first; the task below it adds its own.
+        let mut links = self
+            .question
+            .as_ref()
+            .map_or_else(render::Links::tagging, |q| q.links.clone());
+        let paragraph = self.paragraph(width, &mut links);
         let area = Rect::new(0, 0, width, height);
-        let mut buffer = ratatui::buffer::Buffer::empty(area);
-        ratatui::widgets::Widget::render(paragraph, area, &mut buffer);
-        let fg = buffer.cell((x, y))?.fg;
-        links.target(fg).cloned()
+        target_under(paragraph, &links, area, scroll, Position::new(x, y))
     }
 
     /// The text from `from` to `to` (rows of the whole text, columns inside
@@ -320,8 +361,8 @@ impl DetailText {
         ratatui::widgets::Widget::render(paragraph, area, &mut buffer);
         // Rows of the conversation start with a bar two cells wide.
         // Below a question: its rows, a blank one and the rule.
-        let above = self.question.as_ref().map_or(0, |lines| {
-            Paragraph::new(lines.clone())
+        let above = self.question.as_ref().map_or(0, |question| {
+            Paragraph::new(question.lines.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(width.max(1))
                 + 2
@@ -447,6 +488,8 @@ struct Desk {
     /// Where the left button went down in Details (on screen, and in the
     /// text), until it comes up: a click if it did not move, else a drag.
     press: Option<(Position, (usize, u16))>,
+    /// A press on a link in the question popup, until the button comes up.
+    popup_press: Option<(Position, render::Target)>,
     /// What a drag in Details went over; drawn reversed until the next
     /// click or key.
     selection: Option<Selection>,
@@ -522,6 +565,7 @@ impl Desk {
             edit_request: None,
             run_request: None,
             press: None,
+            popup_press: None,
             selection: None,
             copier: clipboard::copy,
             question_scroll: 0,
@@ -1047,6 +1091,11 @@ impl Desk {
         let down = match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
+                // On a link in the question popup it waits for the release.
+                self.popup_press = self.popup_target(at).map(|target| (at, target));
+                if self.popup_press.is_some() {
+                    return;
+                }
                 // In Details, a press waits: it is a click or a drag.
                 self.press = (self.hits.popup.is_none())
                     .then(|| self.in_detail(at))
@@ -1058,7 +1107,13 @@ impl Desk {
                 return;
             }
             MouseEventKind::Drag(MouseButton::Left) => return self.drag(at),
-            MouseEventKind::Up(MouseButton::Left) => return self.release(),
+            MouseEventKind::Up(MouseButton::Left) => {
+                return match self.popup_press.take() {
+                    Some((from, target)) if from == at => self.act_on(&target),
+                    Some(_) => {}
+                    None => self.release(),
+                };
+            }
             MouseEventKind::ScrollDown => true,
             MouseEventKind::ScrollUp => false,
             _ => return,
@@ -1226,10 +1281,7 @@ impl Desk {
         if self.hits.popup.is_none()
             && let Some(target) = self.target_at(at)
         {
-            match target {
-                render::Target::Link(url) => self.open_link(&url),
-                render::Target::Code(code) => self.copy(&code),
-            }
+            self.act_on(&target);
             return;
         }
         if let Some(popup) = self.hits.popup {
@@ -1328,6 +1380,20 @@ impl Desk {
             self.detail_scroll,
             (at.x - inner.x, at.y - inner.y),
         )
+    }
+
+    /// The link or code drawn under `at` in the question popup.
+    fn popup_target(&self, at: Position) -> Option<render::Target> {
+        let inner = Block::bordered().inner(self.hits.popup?);
+        let question = self.hits.question.as_ref()?;
+        question.target_at(inner, self.question_scroll, at)
+    }
+
+    fn act_on(&mut self, target: &render::Target) {
+        match target {
+            render::Target::Link(url) => self.open_link(url),
+            render::Target::Code(code) => self.copy(code),
+        }
     }
 
     /// Opens a link clicked in Details: in the background when the OS or a
@@ -3024,7 +3090,7 @@ impl Desk {
         let asked = self.focused().cloned().map(|q| {
             let hook = self.on_approval().map(|p| p.display().to_string());
             let about = self.question_item(q.item_id);
-            let (mut lines, shown) = question_lines(&q, &about, hook.as_deref(), inner.width, true);
+            let mut text = question_text(&q, &about, hook.as_deref(), inner.width, true);
             if let Some(task) = q.item_id.filter(|_| self.in_item(&q)) {
                 let on_task = self.asked_on(task);
                 let at = on_task.iter().position(|x| x.id == q.id).unwrap_or(0);
@@ -3033,27 +3099,26 @@ impl Desk {
                 } else {
                     ""
                 };
-                lines.insert(
-                    0,
-                    Line::styled(
-                        format!(
-                            "◆ この項目への問い {}/{}（下に項目の中身）{more}",
-                            at + 1,
-                            on_task.len()
-                        ),
-                        Style::new()
-                            .fg(Color::Rgb(224, 175, 104))
-                            .add_modifier(Modifier::BOLD),
+                let heading = Line::styled(
+                    format!(
+                        "◆ この項目への問い {}/{}（下に項目の中身）{more}",
+                        at + 1,
+                        on_task.len()
                     ),
+                    Style::new()
+                        .fg(Color::Rgb(224, 175, 104))
+                        .add_modifier(Modifier::BOLD),
                 );
-                lines.insert(1, Line::default());
+                for lines in [&mut text.lines, &mut text.tagged] {
+                    lines.splice(0..0, [heading.clone(), Line::default()]);
+                }
             }
-            (q, lines, shown)
+            (q, text)
         });
         // Where the question ends in Details: it is read once its last line
         // has been on screen, whatever follows it.
-        let question_max = asked.as_ref().map(|(_, lines, _)| {
-            let rows = Paragraph::new(lines.clone())
+        let question_max = asked.as_ref().map(|(_, text)| {
+            let rows = Paragraph::new(text.lines.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(inner.width.max(1));
             u16::try_from(rows.saturating_sub(usize::from(inner.height))).unwrap_or(u16::MAX)
@@ -3083,13 +3148,13 @@ impl Desk {
         let text = DetailText {
             title,
             turns,
-            question: asked.as_ref().map(|(_, lines, _)| lines.clone()),
+            question: asked.as_ref().map(|(_, text)| text.clone()),
             question_body: asked
                 .as_ref()
-                .map_or_else(String::new, |(q, _, _)| q.body.clone()),
+                .map_or_else(String::new, |(q, _)| q.body.clone()),
         };
         // Only the draft on screen can be approved (the popup sets its own).
-        self.shown_draft = asked.as_ref().and_then(|(_, _, shown)| shown.clone());
+        self.shown_draft = asked.as_ref().and_then(|(_, text)| text.shown.clone());
         let paragraph = text.paragraph(inner.width, &mut render::Links::default());
         // The row of the log an unread reply starts on.
         let unread = unread.map(|(item, message, turn)| {
@@ -3121,7 +3186,7 @@ impl Desk {
         let mut block = Block::bordered().title(" Details ");
         // Width the question's own footer takes from the bottom border.
         let mut taken = 0;
-        if let Some((q, _, _)) = &asked {
+        if let Some((q, _)) = &asked {
             let question_max = question_max.unwrap_or(self.detail_max);
             if self.detail_scroll >= question_max {
                 self.question_read = Some(q.id);
@@ -3393,9 +3458,10 @@ impl Desk {
                     let about = self.question_item(q.item_id);
                     let rect = popup_rect_sized(area, LARGE_POPUP.0, LARGE_POPUP.1);
                     let (width, height) = (rect.width, rect.height);
-                    let (lines, shown) =
-                        question_lines(q, &about, hook.as_deref(), width.saturating_sub(2), false);
-                    self.shown_draft = shown;
+                    let text =
+                        question_text(q, &about, hook.as_deref(), width.saturating_sub(2), false);
+                    self.shown_draft = text.shown.clone();
+                    let lines = text.lines.clone();
                     self.question_page = height.saturating_sub(4).max(1);
                     let block = Block::bordered()
                         .title(q.kind.label())
@@ -3425,6 +3491,7 @@ impl Desk {
                     clear_popup(f, rect);
                     f.render_widget(paragraph.scroll((self.question_scroll, 0)), rect);
                     self.hits.popup = Some(rect);
+                    self.hits.question = Some(text);
                 }
             }
             Mode::Closed(items, row) => {
@@ -4230,18 +4297,54 @@ fn confirm_update(version: &semver::Version) -> io::Result<bool> {
     Ok(confirmed)
 }
 
+/// A question's screen.
+fn question_text(
+    q: &questions::Question,
+    about: &str,
+    hook: Option<&str>,
+    width: u16,
+    inline: bool,
+) -> QuestionText {
+    // Read once, so the drawn and the tagged lines are the same text.
+    let now = questions::now();
+    let draft = q
+        .draft_path
+        .as_deref()
+        .map(|path| questions::read_draft(path).ok());
+    let mut links = render::Links::tagging();
+    let lines = |links: &mut render::Links| {
+        question_lines(q, about, hook, width, inline, now, draft.as_ref(), links)
+    };
+    let (tagged, _) = lines(&mut links);
+    let (lines, shown) = lines(&mut render::Links::default());
+    QuestionText {
+        lines,
+        tagged,
+        links,
+        shown,
+    }
+}
+
 /// The lines of a question's screen, and the draft shown with its sha256.
+/// `draft` is the draft's text and sha256, if it could be read.
+///
+/// Links in it are drawn as `links` says, except in the command and the
+/// action, and in a permission, whose text is a command.
 ///
 /// What lazygtd itself vouches for (where it goes, the command, the draft,
 /// the action) comes first, verbatim: no Markdown, hidden characters shown
 /// as code points, so what is read is what is approved. The asker's own
 /// explanation follows under its own heading.
+#[allow(clippy::too_many_arguments)]
 fn question_lines(
     q: &questions::Question,
     about: &str,
     hook: Option<&str>,
     width: u16,
     inline: bool,
+    now: i64,
+    draft: Option<&Option<(String, String)>>,
+    links: &mut render::Links,
 ) -> (Vec<ratatui::text::Line<'static>>, Option<(i64, String)>) {
     use ratatui::text::Line;
     let label = Style::new()
@@ -4251,7 +4354,7 @@ fn question_lines(
     let mut lines = Vec::new();
     let deadline = q
         .deadline
-        .map(|d| format!("　残り{}秒", d.saturating_sub(questions::now())))
+        .map(|d| format!("　残り{}秒", d.saturating_sub(now)))
         .unwrap_or_default();
     lines.push(Line::styled(
         format!("{}{deadline}", render::reveal(&q.title)),
@@ -4269,41 +4372,58 @@ fn question_lines(
     let mut shown = None;
     let approval = matches!(q.kind, questions::Kind::Approval | questions::Kind::Send);
     if approval {
-        let mut field = |title: &str, text: &str| {
+        let mut field = |title: &str, text: &str, linked: bool| {
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!("── {title} ──"), label));
-            lines.extend(render::verbatim(text, plain));
+            lines.extend(if linked {
+                render::verbatim_links(text, plain, links)
+            } else {
+                render::verbatim(text, plain)
+            });
         };
         if let Some(destination) = &q.destination {
-            field("送り先", destination);
+            field("送り先", destination, true);
         }
         if let Some(command) = &q.command {
-            field("実行するコマンド（全文）", command);
+            field("実行するコマンド（全文）", command, false);
         }
         if let Some(path) = &q.draft_path {
-            match questions::read_draft(path) {
-                Ok((draft, digest)) if Some(&digest) == q.draft_sha256.as_ref() => {
-                    field("下書き", &format!("{path}\nsha256: {digest}"));
-                    field("下書きの全文", &draft);
-                    shown = Some((q.id, digest));
+            match draft.and_then(Option::as_ref) {
+                Some((draft, digest)) if Some(digest) == q.draft_sha256.as_ref() => {
+                    field("下書き", &format!("{path}\nsha256: {digest}"), false);
+                    field("下書きの全文", draft, true);
+                    shown = Some((q.id, digest.clone()));
                 }
-                Ok(_) => field(
+                Some(_) => field(
                     "下書き",
                     &format!("{path}\n登録のあとに変わりました。承認できません。"),
+                    false,
                 ),
-                Err(_) => field("下書き", &format!("{path}\n読めません。承認できません。")),
+                None => field(
+                    "下書き",
+                    &format!("{path}\n読めません。承認できません。"),
+                    false,
+                ),
             }
         }
         if let Some(action) = &q.action {
             let pretty = serde_json::to_string_pretty(action).unwrap_or_default();
-            field("承認すると on_approval に渡すもの（action）", &pretty);
+            field(
+                "承認すると on_approval に渡すもの（action）",
+                &pretty,
+                false,
+            );
         }
         lines.push(Line::raw(""));
         lines.push(Line::styled("── 問いを出した側の説明 ──", label));
     } else {
         lines.push(Line::raw(""));
     }
-    lines.extend(render::markdown(&q.body, width));
+    lines.extend(if q.kind == questions::Kind::Permission {
+        render::markdown(&q.body, width)
+    } else {
+        render::markdown_links(&q.body, width, links)
+    });
     lines.push(Line::raw(""));
     for o in &q.choices {
         lines.push(Line::raw(format!(
@@ -5361,7 +5481,8 @@ mod tests {
         desk.questions = desk.store.questions(questions::now()).unwrap();
         let text = |id: i64| {
             let q = desk.questions.iter().find(|q| q.id == id).unwrap();
-            let (lines, shown) = question_lines(q, "#1 synthetic", Some("/hook"), 68, false);
+            let QuestionText { lines, shown, .. } =
+                question_text(q, "#1 synthetic", Some("/hook"), 68, false);
             let text = lines
                 .iter()
                 .map(|l| {
@@ -6700,9 +6821,130 @@ mod tests {
             desk.link_at(Position::new(x, y)).as_deref(),
             Some("file:///tmp/synthetic.md")
         );
-        // The question's own lines open nothing.
+        // The question's plain lines open nothing.
         let (x, y) = locate(&screen, "Which name");
         assert_eq!(desk.link_at(Position::new(x, y)), None);
+    }
+
+    #[test]
+    fn links_in_a_question_open_wherever_it_shows_and_answer_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lazygtd.db");
+        let draft = dir.path().join("draft.md");
+        let long = format!("https://example.invalid/{}end", "x".repeat(150));
+        let filler = (1..=60)
+            .map(|n| format!("step {n}\n\n"))
+            .collect::<String>();
+        std::fs::write(
+            &draft,
+            "下書き [題名](https://example.invalid/draft) です\n",
+        )
+        .unwrap();
+        let path = draft.to_str().unwrap();
+        let digest = questions::draft_digest(path).unwrap();
+        let mut store = Sqlite::open(&db).unwrap();
+        let item = store.add_with_body("Synthetic asked", "", "user").unwrap();
+        let body =
+            format!("[memo](file:///synthetic-missing/synthetic.md) and\n\n{long}\n\n{filler}");
+        let send = serde_json::json!({"kind": "send", "title": "Post?", "body": body,
+            "destination": "https://example.invalid/pr/1",
+            "draft_path": path, "draft_sha256": digest});
+        let run = serde_json::json!({"kind": "approval", "title": "Run?",
+            "body": "see https://example.invalid/why", "item_id": item.id,
+            "command": "curl https://example.invalid/command"});
+        let worker = serde_json::json!({"kind": "worker", "title": "Pick", "item_id": item.id,
+            "body": "page [p](file:///tmp/synthetic.html)",
+            "choices": [{"id": 1, "label": "A", "recommended": true},
+                        {"id": 2, "label": "B", "recommended": false}]});
+        let ids = [send, run, worker].map(|q| {
+            store
+                .import_question(&serde_json::from_value(q).unwrap(), questions::now())
+                .unwrap()
+        });
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.select(NEXT);
+        for popup in [false, true] {
+            for (id, expected) in [
+                (
+                    ids[0],
+                    vec![
+                        ("example.invalid/pr/1", "https://example.invalid/pr/1"),
+                        ("](https", "https://example.invalid/draft"),
+                        ("memo (file", "file:///synthetic-missing/synthetic.md"),
+                        ("xxxend", long.as_str()),
+                        ("https://example.invalid/xxx", long.as_str()),
+                    ],
+                ),
+                (
+                    ids[1],
+                    vec![("example.invalid/why", "https://example.invalid/why")],
+                ),
+                (
+                    ids[2],
+                    vec![("synthetic.html", "file:///tmp/synthetic.html")],
+                ),
+            ] {
+                desk.mode = Mode::Desk;
+                desk.focus_question(Some(id));
+                if popup {
+                    desk.open_question(id);
+                }
+                let screen = view(&mut desk, 140, 44);
+                let target = |desk: &Desk, (x, y): (u16, u16)| {
+                    let at = Position::new(x, y);
+                    match if popup {
+                        desk.popup_target(at)
+                    } else {
+                        desk.target_at(at)
+                    } {
+                        Some(render::Target::Link(url)) => Some(url),
+                        _ => None,
+                    }
+                };
+                for (needle, url) in expected {
+                    let at = locate(&screen, needle);
+                    assert_eq!(target(&desk, at).as_deref(), Some(url), "{popup} {needle}");
+                }
+                if id == ids[1] {
+                    // The command opens nothing.
+                    let at = locate(&screen, "example.invalid/command");
+                    assert_eq!(target(&desk, at), None);
+                }
+            }
+        }
+
+        // A click opens (here: a file that is missing) and changes nothing
+        // else: not what is read, nor the place, nor an answer.
+        for popup in [false, true] {
+            desk.mode = Mode::Desk;
+            desk.focus_question(Some(ids[0]));
+            if popup {
+                desk.open_question(ids[0]);
+            }
+            let screen = view(&mut desk, 140, 44);
+            let at = locate(&screen, "memo (file");
+            desk.status.clear();
+            let mode = format!("{:?}", desk.mode);
+            click(&mut desk, at);
+            assert_eq!(desk.status, "", "waits for the release");
+            mouse_at(&mut desk, MouseEventKind::Up(MouseButton::Left), at);
+            assert!(desk.status.contains("synthetic.md"), "{}", desk.status);
+            view(&mut desk, 140, 44);
+            assert_eq!(format!("{:?}", desk.mode), mode);
+            assert_eq!(desk.focused().unwrap().id, ids[0]);
+            assert_eq!(desk.question_read, None);
+            assert_eq!((desk.detail_scroll, desk.question_scroll), (0, 0));
+            for id in ids {
+                assert_eq!(kept_answer(&db, id), (None, None));
+            }
+        }
+        // Let go elsewhere, the popup opens nothing.
+        let screen = view(&mut desk, 140, 44);
+        let (x, y) = locate(&screen, "memo (file");
+        desk.status.clear();
+        click(&mut desk, (x, y));
+        mouse_at(&mut desk, MouseEventKind::Up(MouseButton::Left), (x, y + 1));
+        assert_eq!(desk.status, "");
     }
 
     thread_local! {
