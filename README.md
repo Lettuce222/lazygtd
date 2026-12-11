@@ -128,7 +128,8 @@ replace a running process this way, only says that the new version is there.
   giving drags back to the terminal or tmux.
   While the TUI has the mouse, the terminal no longer opens links (Ghostty
   stops looking for them, so Cmd+click does nothing), so a click on a link in
-  Details opens it here: on its label or its address, for Markdown links,
+  Details or in a question (its text, destination and draft, but not its
+  command) opens it here, answering nothing: on its label or its address, for Markdown links,
   `<...>` links and bare `http(s)://` and `file://` URLs. Web pages go to the
   OS opener (`open`, `xdg-open`), and so does a `file://` HTML file (`.html`,
   `.htm`), to show it in the default browser. A `file://` Markdown file opens in `leaf
