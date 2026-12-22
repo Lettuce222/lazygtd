@@ -7,7 +7,16 @@ database and does not import legacy GTD files.
 
 ## Run a prebuilt release
 
-Download the archive for your terminal from [GitHub Releases](https://github.com/Lettuce222/lazygtd/releases). No local compiler is required.
+On macOS and Linux (including WSL), run `sh install.sh` from a checkout or
+download the [standalone installer](https://raw.githubusercontent.com/Lettuce222/lazygtd/main/install.sh).
+It uses curl, Python 3, tar and sha256sum or shasum to install the latest
+normal release to `~/.local/bin/lazygtd`. On native Windows, run
+`.\install.ps1` from a checkout in PowerShell with curl.exe available.
+It installs to `%LOCALAPPDATA%\Programs\lazygtd`. Both scripts verify
+the archive checksum and executable version before replacing a binary.
+They leave PATH unchanged.
+
+For a manual install, download the archive for your terminal from [GitHub Releases](https://github.com/Lettuce222/lazygtd/releases). No local compiler is required.
 
 | Terminal | Archive platform suffix |
 | --- | --- |

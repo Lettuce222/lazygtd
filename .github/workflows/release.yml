@@ -112,6 +112,10 @@ jobs:
           cargo test --locked --no-run --target "$BUILD_TARGET"
           cargo build --release --locked --target "$BUILD_TARGET"
           test "$(lipo -archs "target/$BUILD_TARGET/release/lazygtd")" = arm64
+      - name: Test Windows installer with local fixtures
+        if: matrix.platform == 'windows-x86_64'
+        shell: powershell
+        run: .\scripts\test_install_windows.ps1
       - name: Test and build Windows
         if: runner.os == 'Windows'
         shell: pwsh
