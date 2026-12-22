@@ -7,12 +7,13 @@ Rust の TUI（GTD の項目と、エージェントの窓口のフロントエ�
 lazygtd はまだ形を探している途中なので、使い勝手の直しや体験の変更は、持ち主の承認を待たずに main に入れ、手元の lazygtd にすぐ反映する。ほかの worker が別のブランチで並行して直していることを前提にする。
 
 1. ブランチ: worktree のブランチを、push の前に `feat/…`・`fix/…`・`docs/…` などに `git branch -m` で変える（既存の PR の head の名前に合わせる）。
-2. テストを通す: 次の 4 つをすべて通す。TUI の見た目や操作を変えたら、`cargo run --locked -- --demo` で触って確かめる。
+2. テストを通す: 次の 5 つをすべて通す。TUI の見た目や操作を変えたら、`cargo run --locked -- --demo` で触って確かめる。
 
    ```sh
    cargo fmt --all -- --check
    cargo clippy --locked --all-targets -- -D warnings
    cargo test --locked
+   python3 -m unittest discover -s .github/scripts -p test_release_plan.py
    python3 -m unittest discover -s scripts -p 'test_*.py'
    ```
 
@@ -23,7 +24,7 @@ lazygtd はまだ形を探している途中なので、使い勝手の直しや
    gh pr create --repo Lettuce222/lazygtd --base main --head <ブランチ> --title '<コミットと同じ形の題>' --body-file <本文のファイル>
    ```
 
-5. マージする: PR の CI を待たずに、手元の 4 つが通っていればマージする。マージのやり方は merge commit（これまでの履歴に合わせる）。`--admin` と `--auto` は付けない。
+5. マージする: PR の CI を待たずに、手元の 5 つが通っていればマージする。マージのやり方は merge commit（これまでの履歴に合わせる）。`--admin` と `--auto` は付けない。
 
    ```sh
    gh pr merge <番号> --repo Lettuce222/lazygtd --merge --delete-branch
@@ -55,7 +56,7 @@ lazygtd はまだ形を探している途中なので、使い勝手の直しや
 
 ## リリース
 
-- main への push（PR のマージ）ごとに、GitHub Actions（[release.yml](.github/workflows/release.yml)）が次の preview の版を決めて、全プラットフォームの build とテストのあとにプレリリースを出す。worker はリリースのために何もしない。版も上げない。
+- GitHub Actions が main の前回リリース以降の Conventional Commits から次の版を決め、検証後に公開する。`feat` は minor、`fix` は patch。破壊的変更には `!` または `BREAKING CHANGE:` を付ける。文書やテストだけの変更では公開しない。通常の作業では Cargo の版を変更しない。詳細は [採番規則](CONTRIBUTING.md#versioning) を参照。
 - 手元の lazygtd は install-local の build を使い、リリースを待たない。install-local の build は、起動時の新しいリリースの確認を飛ばす（リリースが手元の main より古いことがあるため）。リリースに戻すときは `lazygtd update` を実行する。
 - main の CI が落ちたら（ほかの OS だけで落ちるテストなど）、直すのも同じ流れで行う。
 

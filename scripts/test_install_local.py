@@ -63,7 +63,8 @@ class InstallLocalTest(unittest.TestCase):
         }
 
     def commit_main(self, marker):
-        (self.upstream / "Cargo.toml").write_text('[package]\nname = "lazygtd"\nversion = "0.1.0-preview.8"\n')
+        (self.upstream / "Cargo.toml").write_text('[package]\nname = "lazygtd"\nversion = "0.1.0"\n')
+        (self.upstream / "Cargo.lock").write_text('[[package]]\nname = "lazygtd"\nversion = "0.1.0"\n')
         (self.upstream / "marker").write_text(marker)
         git(self.upstream, "add", ".")
         git(self.upstream, "commit", "--quiet", "-m", marker)
@@ -94,10 +95,22 @@ class InstallLocalTest(unittest.TestCase):
         result = self.run_script()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.installed(), f"lazygtd 0.1.0-preview.8+main.{newer}")
+        self.assertEqual(self.installed(), f"lazygtd 0.1.0+main.{newer}")
         self.assertIn("# two", self.dest.read_text())
         self.assertEqual(git(self.clone, "rev-parse", "--abbrev-ref", "HEAD"), "feature")
         self.assertEqual((self.clone / "marker").read_text(), "feature")
+
+    def test_stamps_highest_reachable_normal_version_on_the_export_only(self):
+        for tag in ("v0.1.9", "v0.1.10", "v0.2.0-preview.1"):
+            git(self.upstream, "tag", "--no-sign", tag)
+        git(self.upstream, "push", "--quiet", "origin", "--tags")
+        newer = self.commit_main("two")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed(), f"lazygtd 0.1.10+main.{newer}")
+        for name in ("Cargo.toml", "Cargo.lock"):
+            self.assertIn('version = "0.1.10"', (self.tmp / "cache" / "src" / name).read_text())
+            self.assertIn('version = "0.1.0"', (self.clone / name).read_text())
 
     def test_skips_a_build_that_is_already_installed_unless_forced(self):
         self.assertEqual(self.run_script().returncode, 0)

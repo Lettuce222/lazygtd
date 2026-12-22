@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       - name: Resolve the Cargo version
         run: cargo metadata --locked --no-deps --format-version 1 > cargo-metadata.json
-      - name: Allocate the release tag for this main commit
+      - name: Plan the SemVer release from Conventional Commits
         id: version
         env:
           GH_REPO: ${{ github.repository }}
@@ -171,7 +171,7 @@ jobs:
           TAG: ${{ needs.release-plan.outputs.tag }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum -- \
             "lazygtd-$TAG-linux-x86_64.tar.gz" "lazygtd-$TAG-linux-aarch64.tar.gz" \
             "lazygtd-$TAG-macos-arm64.tar.gz" "lazygtd-$TAG-macos-x86_64.tar.gz" \
@@ -207,8 +207,6 @@ jobs:
             [[ "$status" == 2 ]] || exit "$status"
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$RELEASE_SHA" --silent
           fi
-          flags=()
-          if [[ "$TAG" == *-preview.* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${assets[@]}" SHA256SUMS \
-            --verify-tag "${flags[@]}" --title "lazygtd $TAG" \
+            --verify-tag --title "lazygtd $TAG" \
             --notes 'Includes builds with bundled SQLite, SHA256SUMS and GitHub build provenance. The Apple Silicon build was cross-compiled on Intel, checked for arm64 architecture and its test targets compiled, but was not executed on Apple Silicon. Other release targets were tested natively. The executables are not OS-signed or notarized.'

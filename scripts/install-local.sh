@@ -40,7 +40,7 @@ if [ -z "$cargo" ]; then
     if [ -x "$HOME/.cargo/bin/cargo" ]; then cargo=$HOME/.cargo/bin/cargo; else cargo=cargo; fi
 fi
 
-git -C "$repo" fetch --quiet "$remote" main || fail "could not fetch $remote main"
+git -C "$repo" fetch --quiet --tags "$remote" main || fail "could not fetch $remote main"
 commit=$(git -C "$repo" rev-parse --verify "refs/remotes/$remote/main^{commit}") || fail "no $remote/main"
 short=$(printf '%s' "$commit" | cut -c1-7)
 build="main.$short"
@@ -48,6 +48,14 @@ build="main.$short"
 version=$(git -C "$repo" show "$commit:Cargo.toml" |
     awk '/^name = "lazygtd"$/ { getline; if (sub(/^version = "/, "")) { sub(/"$/, ""); print; exit } }')
 [ -n "$version" ] || fail "no lazygtd version in Cargo.toml at $short"
+# CI stamps its own builds, so the manifest only provides a lower bound.
+base=$version
+version=$({
+    printf 'v%s\n' "$base"
+    git -C "$repo" tag --merged "$commit" --list 'v*'
+} | awk '/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ { print substr($0, 2) }' |
+    sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+version=${version:-$base}
 expected="lazygtd $version+$build"
 
 if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
@@ -81,6 +89,17 @@ src="$cache/src"
 rm -rf "$src"
 mkdir -p "$src"
 git -C "$repo" archive "$commit" | tar -x -C "$src" || fail "could not export $short"
+
+if [ "$version" != "$base" ]; then
+    for file in "$src/Cargo.toml" "$src/Cargo.lock"; do
+        awk -v version="$version" '
+            /^name = "lazygtd"$/ { print; getline; $0 = "version = \"" version "\""; found++ }
+            { print }
+            END { if (found != 1) exit 1 }
+        ' "$file" > "$file.tmp" || fail "could not stamp $file"
+        mv "$file.tmp" "$file"
+    done
+fi
 
 echo "install-local: building $build ($version)" >&2
 (cd "$src" && CARGO_TARGET_DIR="$cache/target" LAZYGTD_LOCAL_BUILD="$build" "$cargo" build --release --locked --quiet) ||

@@ -11,7 +11,8 @@ import sys
 import tarfile
 import zipfile
 
-TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-preview\.[0-9]+)?")
+from release_plan import TAG
+
 LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "unlicense", "copyright")
 
 

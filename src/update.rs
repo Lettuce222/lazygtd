@@ -22,7 +22,7 @@ const MAX_BINARY: u64 = 100 * 1024 * 1024;
 pub const LOCAL_BUILD: Option<&str> = option_env!("LAZYGTD_LOCAL_BUILD");
 
 /// The version `--version` prints: the Cargo version, with the local build as
-/// semver build metadata (`0.1.0-preview.8+main.1a2b3c4`).
+/// semver build metadata (`0.1.0+main.1a2b3c4`).
 pub fn version_label() -> String {
     label(VERSION, LOCAL_BUILD)
 }
@@ -56,12 +56,16 @@ struct Link {
 
 fn release_version(tag: &str) -> Option<Version> {
     let ver = Version::parse(tag.strip_prefix('v')?).ok()?;
-    let preview = ver
-        .pre
-        .as_str()
-        .strip_prefix("preview.")
-        .and_then(|n| n.parse::<u32>().ok());
-    (ver.build.is_empty() && (ver.pre.is_empty() || preview.is_some())).then_some(ver)
+    (ver.build.is_empty() && ver.pre.is_empty()).then_some(ver)
+}
+
+// Explicit updates can switch a local main build to the same numbered release.
+fn should_install(current: &Version, release: &Version) -> bool {
+    match current.cmp_precedence(release) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => current.build.as_str().starts_with("main."),
+        std::cmp::Ordering::Greater => false,
+    }
 }
 
 fn newest_release(feed: &str) -> Result<Option<Version>> {
@@ -111,7 +115,7 @@ pub fn available() -> Result<Option<Version>> {
     let feed = download(&format!("{REPO}/releases.atom"), 4, 10 * 1024 * 1024)?;
     let latest =
         newest_release(std::str::from_utf8(&feed)?)?.ok_or("no published lazygtd release")?;
-    Ok((latest > Version::parse(VERSION)?).then_some(latest))
+    Ok((should_install(&Version::parse(&version_label())?, &latest)).then_some(latest))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -228,7 +232,7 @@ pub fn install(version: &Version) -> Result<PathBuf> {
         .truncate(false)
         .open(directory.join(".lazygtd-update.lock"))?;
     lock.lock()?;
-    if executable_version(&executable)? < *version {
+    if should_install(&executable_version(&executable)?, version) {
         #[cfg(unix)]
         staged.persist(&executable)?;
         #[cfg(windows)]
@@ -271,31 +275,39 @@ mod tests {
 
     #[test]
     fn local_builds_carry_their_commit_as_build_metadata() {
-        assert_eq!(label("0.1.0-preview.8", None), "0.1.0-preview.8");
-        assert_eq!(label("0.1.0-preview.8", Some("")), "0.1.0-preview.8");
-        let local = label("0.1.0-preview.8", Some("main.1a2b3c4"));
-        assert_eq!(local, "0.1.0-preview.8+main.1a2b3c4");
+        assert_eq!(label("0.1.0", None), "0.1.0");
+        assert_eq!(label("0.1.0", Some("")), "0.1.0");
+        let local = label("0.1.0", Some("main.1a2b3c4"));
+        assert_eq!(local, "0.1.0+main.1a2b3c4");
         let parsed = Version::parse(&local).unwrap();
-        assert!(parsed < Version::parse("0.1.0-preview.9").unwrap());
+        let release = Version::parse("0.1.0").unwrap();
+        assert!(should_install(&parsed, &release));
+        assert!(!should_install(&release, &release));
+        assert!(!should_install(&parsed, &Version::parse("0.0.9").unwrap()));
     }
 
     #[test]
-    fn selects_the_highest_supported_published_release_including_previews() {
+    fn updates_previews_to_normal_releases_and_ignores_future_prereleases() {
         let feed = format!(
             r#"<feed xmlns="http://www.w3.org/2005/Atom">
               <link href="{REPO}/releases/tag/v9.0.0"/>
               <entry><link rel="alternate" href="{REPO}/releases/tag/v0.1.0-preview.9"/></entry>
-              <entry><link href="{REPO}/releases/tag/v0.1.0-preview.10"/></entry>
+              <entry><link href="{REPO}/releases/tag/v0.2.0-preview.10"/></entry>
+              <entry><link href="{REPO}/releases/tag/v0.1.0"/></entry>
+              <entry><link href="{REPO}/releases/tag/v0.0.9"/></entry>
+              <entry><link href="{REPO}/releases/tag/v0.3.0+main.dev"/></entry>
               <entry><link href="{REPO}/releases/tag/v1.0.0-rc.1"/></entry>
               <entry><link href="https://example.org/releases/tag/v5.0.0"/></entry>
               <entry><link rel="self" href="{REPO}/releases/tag/v3.0.0"/></entry>
             </feed>"#
         );
-        assert_eq!(
-            newest_release(&feed).unwrap().unwrap().to_string(),
-            "0.1.0-preview.10"
-        );
-        assert!(release_version("v0.1.0").unwrap() > release_version("v0.1.0-preview.10").unwrap());
+        let latest = newest_release(&feed).unwrap().unwrap();
+        assert_eq!(latest.to_string(), "0.1.0");
+        assert!(should_install(
+            &Version::parse("0.1.0-preview.53").unwrap(),
+            &latest
+        ));
+        assert!(should_install(&latest, &Version::parse("0.1.1").unwrap()));
     }
 
     #[test]

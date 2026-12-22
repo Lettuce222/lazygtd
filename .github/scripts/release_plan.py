@@ -7,15 +7,36 @@ import subprocess
 import sys
 
 NUMBER = r"(0|[1-9][0-9]{0,8})"
-TAG = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}(?:-preview\.{NUMBER})?")
+TAG = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}")
+HEADER = re.compile(r"([\w-]+)(?:\([^)\n]+\))?(!)?: \S")
+BREAKING = re.compile(r"^BREAKING[ -]CHANGE: \S", re.MULTILINE)
 
 
 def key(tag):
     match = TAG.fullmatch(tag)
-    if match is None:
-        return None
-    major, minor, patch, preview = match.groups()
-    return int(major), int(minor), int(patch), preview is None, int(preview or 0)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def commit_messages(base, commit):
+    log = subprocess.check_output(
+        ["git", "log", "--no-merges", "-z", "--format=%B", f"{base}..{commit}", "--"],
+        encoding="utf-8", errors="replace",
+    )
+    return log.split("\0")
+
+
+def bump(version, messages):
+    major, minor, patch = version
+    candidates = []
+    for message in messages:
+        header = HEADER.match(message)
+        if BREAKING.search(message) or (header and header[2]):
+            return (major + 1, 0, 0) if major else (0, minor + 1, 0)
+        if header and header[1].lower() == "feat":
+            candidates.append((major, minor + 1, 0))
+        elif header and header[1].lower() in ("fix", "perf", "revert", "build"):
+            candidates.append((major, minor, patch + 1))
+    return max(candidates, default=None)
 
 
 def root_version(metadata):
@@ -29,29 +50,36 @@ def root_version(metadata):
     return packages[0]["version"]
 
 
-def next_tag(source_version, refs, published, commit, is_ancestor):
-    source = "v" + source_version
-    if key(source) is None:
-        raise ValueError("unsupported lazygtd release version")
+def next_tag(source_version, refs, published, commit, is_ancestor, messages=commit_messages):
+    source = key("v" + source_version)
+    if source is None:
+        raise ValueError("expected a normal lazygtd version (X.Y.Z)")
 
-    published = {tag for tag in published if key(tag) is not None}
-    own_tags = [tag for tag, target in refs.items() if target == commit and key(tag) is not None]
-    if published.intersection(own_tags):
-        return ""
-    if published:
-        latest = refs[max(published, key=key)]
-        if latest != commit and is_ancestor(commit, latest):
+    # Historical preview tags do not reserve their normal release.
+    reserved = {v: target for tag, target in refs.items() if (v := key(tag))}
+    latest = max(filter(None, map(key, published)), default=None)
+    if latest:
+        if latest not in reserved:
+            raise ValueError("missing Git tag for the latest published release")
+        base = reserved[latest]
+        if base == commit or is_ancestor(commit, base):
             return ""
-    if own_tags:
-        return max(own_tags, key=key)
 
-    reserved = [key(tag) for tag in refs if key(tag) is not None]
-    if not reserved or key(source) > max(reserved):
-        return source
-    major, minor, patch, stable, preview = max(reserved)
-    if stable:
-        return f"v{major}.{minor}.{patch + 1}"
-    return f"v{major}.{minor}.{patch}-preview.{preview + 1}"
+    # Resume a failed publish without allocating a second tag for this commit.
+    own = max((v for v, target in reserved.items() if target == commit), default=None)
+    if own and latest and own <= latest:
+        return ""
+    version = own or source
+    if not own and latest and source <= latest:
+        version = bump(latest, messages(base, commit))
+        if not version:
+            return ""
+    # An interrupted publish may already have reserved this version.
+    highest = max(reserved, default=None)
+    if not own and highest and version <= highest:
+        major, minor, patch = highest
+        version = (major, minor, patch + 1)
+    return "v" + ".".join(map(str, version))
 
 
 def read_refs(lines):
@@ -84,7 +112,7 @@ def stamp(tag, directory):
             raise ValueError(f"missing or ambiguous lazygtd version in {path}")
         changed[path] = contents
     for path, contents in changed.items():
-        path.write_text(contents, encoding="utf-8", newline="\n")
+        path.write_bytes(contents.encode("utf-8"))
 
 
 if __name__ == "__main__":

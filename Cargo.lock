@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "lazygtd"
-version = "0.1.0-preview.8"
+version = "0.1.0"
 dependencies = [
  "crossterm",
  "flate2",

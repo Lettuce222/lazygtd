@@ -1,11 +1,11 @@
-# lazygtd · Rust preview
+# lazygtd
 
 lazygtd is a standalone terminal GTD desk inspired by lazygit. It does not need
 Go, Python, dotfiles, Hub, Linear or a separately installed SQLite. SQLite
-3.54.1 is bundled in the executable. This preview neither reads nor migrates
-legacy GTD files; it starts with a separate empty database.
+3.54.1 is bundled in the executable. lazygtd starts with a separate empty
+database and does not import legacy GTD files.
 
-## Run a prebuilt preview
+## Run a prebuilt release
 
 Download the archive for your terminal from [GitHub Releases](https://github.com/Lettuce222/lazygtd/releases). No local compiler is required.
 
@@ -24,8 +24,9 @@ Linux/WSL, or `shasum -a 256 PATH` on macOS. Run `./lazygtd --demo` on
 Linux/macOS or `.\lazygtd.exe --demo` in PowerShell. Release binaries are
 not signed or notarized; checksums do not override platform trust prompts.
 
-Run `lazygtd update` to install the newest published release, including
-previews. When opening the interactive TUI, lazygtd checks for a newer
+Run `lazygtd update` to install the latest normal release (`vX.Y.Z`). Existing
+`0.1.0-preview.N` builds can update directly to `0.1.0`. New releases ignore
+prereleases. When opening the interactive TUI, lazygtd checks for a newer
 release. Press `y` to update and reopen the TUI with the same arguments, or
 `n` to continue. The update verifies the release archive against
 `SHA256SUMS` and replaces the executable in its current location. An
@@ -36,7 +37,9 @@ To run the newest `main` before its release, run `sh scripts/install-local.sh`
 from any checkout. It builds `origin/main` (not the checked-out branch) and
 installs it to `~/.local/bin/lazygtd`. Such a build prints
 `<version>+main.<commit>` for `--version` and skips the startup release
-check; `lazygtd update` switches it back to the newest release.
+check. The version follows the highest normal tag reachable from that commit,
+with the Cargo version as a minimum. Use `lazygtd update` to switch to an
+equal or newer published version.
 
 A running TUI notices when another lazygtd version is put in place of its
 executable (by either of these). It waits until you are on the plain desk
@@ -176,7 +179,7 @@ deciding whether to retry. The item change and its event history are
 committed together. Agents can create, read, edit, archive and reply
 through the same CLI with JSON output; see the
 [agent CLI guide](docs/agent-cli.md). There is no account, synchronization, legacy data import,
-encryption, or Linear integration in this preview.
+encryption, or Linear integration.
 
 ## Maintain or stage a release
 
@@ -185,14 +188,12 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The build compiles the bundled C SQLite sources with the developer/CI
-toolchain; this is not a user-side dependency. Each push to `main` queues a
-build of that commit. The workflow allocates the next version, stamps the
-build with it and publishes after lint and the platform matrix pass. It
-tags the tested commit, incrementing the preview number or stable patch
-version within the current series. To start a new series, raise the base
-version in `Cargo.toml` and `Cargo.lock`. Pull requests run CI without
-publishing. Use **Run workflow** on `main` to retry an unpublished build.
+The build compiles bundled SQLite with the developer or CI toolchain.
+Normal releases start at `v0.1.0`. GitHub Actions selects the next
+[SemVer version from Conventional Commits](CONTRIBUTING.md#versioning)
+on `main`. It stamps the build, then tags the tested commit and publishes
+after lint and the platform matrix pass. Pull requests run CI only.
+Use **Run workflow** on `main` to retry an unpublished build.
 The release includes
 SHA256SUMS, bundled notices and GitHub build provenance, not OS signatures. When the native Apple Silicon runner is unavailable, the ARM Mac binary is cross-compiled and architecture-checked on Intel macOS, not runtime-tested on Apple Silicon. The previous Go implementation is [in dotfiles history](https://github.com/Lettuce222/dotfiles/tree/322bea95fea96e491cc1c742e32a92c231c5b61f/tools/lazygtd).
 
