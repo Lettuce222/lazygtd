@@ -28,6 +28,7 @@ Without a config, messages stay local until collected. Select a queued item with
 --claude-review shows live Claude questions/approval waits in Next Actions.\n\
 --on-approval /absolute/path/to/hook receives approvals given in the TUI (see docs/approval-hook.md).\n\
 --watch-agents /absolute/path/to/claude shows each session's state and step in the Agents pane.\n\
+watch github|slack|all [--loop] [--dry-run] collects notifications into Inbox (Python 3).\n\
 Commands: add TITLE [BODY] [--box BOX] [--assignee me|agent] [--meta KEY=VALUE]...\n\
           edit-body ID REV (BODY | -) | retitle ID REV TITLE | move ID REV BOX\n\
           done ID REV | archive ID REV | reopen ID REV\n\
@@ -514,6 +515,47 @@ pub fn run(args: &[OsString]) -> Result<()> {
         .iter()
         .map(|a| a.to_str().ok_or("command arguments must be valid UTF-8"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if let ["watch", source @ ("github" | "slack" | "all"), options @ ..] = rest.as_slice() {
+        if demo
+            || options
+                .iter()
+                .any(|s| !matches!(*s, "--dry-run" | "--loop"))
+        {
+            return Err("invalid watch options".into());
+        }
+        let path = match db {
+            Some(path) => path,
+            None => work_path()?,
+        };
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        crate::db_file::create_profile_dir(directory)?;
+        let mut state = path.as_os_str().to_owned();
+        state.push(".watch");
+        crate::db_file::create_profile_dir(std::path::Path::new(&state))?;
+        let mut cmd = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" });
+        let mut child = cmd
+            .args(["-I", "-", "sync", source])
+            .args(options)
+            .env("LAZYGTD", env::current_exe()?)
+            .env("LAZYGTD_DB", path)
+            .env("LAZYGTD_WATCH_STATE", state)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(include_bytes!("../scripts/watch.py"))?;
+        return if child.wait()?.success() {
+            Ok(())
+        } else {
+            Err("watch failed; check provider access".into())
+        };
+    }
     let (action, actor) = if matches!(
         rest.as_slice(),
         [] | [

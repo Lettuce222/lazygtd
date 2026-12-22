@@ -40,8 +40,8 @@
   標準では追加指示は最近の会話を文脈に含む新しい実行。
   [セッション設定](agent-sessions.md)で、Codex / Claude Codeの正確なUUIDを指定して再開できる。
   Codex と信頼する起動の Claude Code は、[バックグラウンドで並べて](background-runs.md)動かせる。
-- [実装 worker](workers.md) は項目別 worktree、Codex への追加指示、実行中の許可確認、
-  Claude Code の hook 連携に対応する。
+- [実装 worker と見張り](workers.md) は項目別 worktree、Codex への追加指示、実行中の許可確認、
+  Claude Code の hook 連携、独立した `watch` コマンドでの GitHub・Slack 取り込みに対応する。
 - `question-import JSON` と `question-reply` / `question-reason` は
   手元の連携口。この口での登録・回答はローカルのみで、MCPやコマンドを許可しない。
   実行に結んだ問い（kind desk・worker）の答えだけは、[その実行のセッションを再開して](agent-cli.md#問いの答えを届ける)
@@ -71,6 +71,6 @@
 
 ## まだ試作外
 
-TUI を閉じた後の常時監視、社内GitHub（github.com 以外）のPR監視、
+監視サービスの自動起動、社内GitHub（github.com 以外）のPR監視、
 端末画面へのジャンプ、旧Hubデータの取り込み。
 実CLIの起動や非認証エラーへの到達と、認証済みモデルの応答・実セッション再開は区別する。

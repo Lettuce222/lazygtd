@@ -21,3 +21,6 @@ agent.json
 *-shm
 *-journal
 *.assets/
+*.db.watch/
+*.sqlite.watch/
+*.sqlite3.watch/

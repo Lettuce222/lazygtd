@@ -37,7 +37,9 @@ process, so weaknesses in those settings are outside lazygtd's scope.
 trusted repository. Git metadata and hooks are shared. Inspect the target
 and the scope of each request before approving. A turn-scoped network or
 filesystem grant may cover multiple operations. The database can contain
-prompts, permission requests, commands, diffs and results.
+prompts, permission requests, commands, diffs and results. Keep the
+adjacent watch history private too. Supply Slack credentials only to the
+watch process.
 
 Download from GitHub Releases, then verify the archive against SHA256SUMS. For
 signed GitHub build provenance, run:

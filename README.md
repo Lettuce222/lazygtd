@@ -251,7 +251,7 @@ For implementation, add a trusted Git root to the Codex configuration above.
 Press `0`, then `N`, enter `/work app Fix the failing test` and confirm the
 preview. This opts that item into a writable worktree. You can send follow-up
 instructions, review permission requests and resume the same thread. See
-[implementation workers](docs/workers.md).
+[implementation workers and GitHub/Slack monitoring](docs/workers.md).
 
 For Claude Code, change the provider to `claude` and point the executable at
 Claude Code. For other noninteractive agents, use a trusted executable that
@@ -388,7 +388,8 @@ Optional integrations:
 - [Live, narrowly scoped Codex and Claude review](docs/approvals.md) (read-only mode only).
 
 Only implementation workers and opt-in Claude hooks relay live permission
-decisions. Import from the old Hub is outside this scope. Real runs are foreground in the
+decisions. Monitoring runs while `lazygtd watch github|slack|all --loop` is
+running. Import from the old Hub is outside this scope. Real runs are foreground in the
 launching terminal unless the configuration opts into background runs. A forced process shutdown may leave an active record
 that needs manual recovery. After verifying the worker really stopped, run
 `agent-recover ID RUN --confirmed-stopped`. This only repairs the local record,
