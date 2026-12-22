@@ -27,7 +27,7 @@ pub const IDLE: Duration = Duration::from_secs(5);
 pub const RESUME_ENV: &str = "LAZYGTD_RESUME";
 
 /// What tells one file at a path from another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     len: u64,
     modified: Option<SystemTime>,

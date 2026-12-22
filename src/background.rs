@@ -1,6 +1,5 @@
-//! Background runs: a run whose official CLI session keeps going after the
-//! launch command returns. The run stays `running` until the CLI's own
-//! session list reports that the session stopped.
+//! Background reservations are shared across providers. Only Claude runs
+//! need polling. A detached Codex worker records its own completion.
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -30,11 +29,11 @@ pub fn set_session(c: &Connection, run: i64, session: &str) -> Result<()> {
     Ok(())
 }
 
-/// A background run as lazygtd recorded it. `handle` is the id the CLI's
-/// `attach`, `logs` and `rm` commands take; it is unset until the session
-/// appears in the CLI's list.
+/// Claude handles identify a session for attach/logs/rm. A Codex handle
+/// identifies the detached lazygtd worker that owns this reservation.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Run {
+    pub provider: String,
     pub run_id: i64,
     pub item_id: i64,
     pub name: String,
@@ -90,7 +89,8 @@ pub fn bind(c: &Connection, run: i64, handle: &str) -> Result<()> {
     Ok(())
 }
 
-const SELECT: &str = "SELECT b.run_id,a.item_id,b.name,b.handle,a.state='running',b.cleaned
+const SELECT: &str =
+    "SELECT b.run_id,a.item_id,b.name,b.handle,a.state='running',b.cleaned,a.provider
     FROM agent_background b JOIN agent_run a ON a.id=b.run_id";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
@@ -101,12 +101,13 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         handle: r.get(3)?,
         running: r.get(4)?,
         cleaned: r.get(5)?,
+        provider: r.get(6)?,
     })
 }
 
 pub fn running(c: &Connection) -> Result<Vec<Run>> {
     let mut stmt = c.prepare(&format!(
-        "{SELECT} WHERE a.state='running' ORDER BY b.run_id"
+        "{SELECT} WHERE a.state='running' AND a.provider='claude' ORDER BY b.run_id"
     ))?;
     Ok(stmt
         .query_map([], row)?

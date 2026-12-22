@@ -4,6 +4,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+mod codex_background;
+mod implementation;
+pub(crate) mod worker_hook;
+mod worktree;
+pub(crate) use codex_background::worker as codex_worker;
 use std::{
     env,
     ffi::OsString,
@@ -23,6 +28,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 enum Provider {
     Codex,
     Claude,
+    /// An explicitly trusted executable. stdin is the prompt, stdout the report.
+    Command,
 }
 
 impl Provider {
@@ -30,6 +37,7 @@ impl Provider {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Command => "command",
         }
     }
 
@@ -37,6 +45,10 @@ impl Provider {
         let mut cmd = Command::new(executable);
         let trusted = launch.mode == LaunchMode::Trusted;
         match (self, trusted) {
+            (Self::Command, _) => {
+                cmd.args(launch.args);
+                return cmd;
+            }
             (Self::Codex, false) => cmd.args([
                 "-a",
                 "never",
@@ -135,17 +147,11 @@ impl Provider {
             ]);
         }
         if trusted {
-            match self {
-                Self::Codex => {
-                    if let Some(sandbox) = launch.permission_mode {
-                        cmd.args(["--sandbox", sandbox]);
-                    }
-                }
-                Self::Claude => {
-                    if let Some(rules) = launch.rules_file {
-                        cmd.arg("--append-system-prompt-file").arg(rules);
-                    }
-                }
+            if let (Self::Codex, Some(sandbox)) = (self, launch.permission_mode) {
+                cmd.args(["--sandbox", sandbox]);
+            }
+            if let (Self::Claude, Some(rules)) = (self, launch.rules_file) {
+                cmd.arg("--append-system-prompt-file").arg(rules);
             }
         }
         if let Some(model) = launch.model {
@@ -181,11 +187,13 @@ impl Provider {
         match self {
             Self::Codex => &["read-only", "workspace-write"],
             Self::Claude => &["default", "acceptEdits", "plan", "auto", "dontAsk"],
+            Self::Command => &[],
         }
     }
 
     fn settings_read(self) -> &'static str {
         match self {
+            Self::Command => "指定したコマンドの設定に従います",
             Self::Codex => {
                 "CLIの既定（ユーザーとプロジェクトのconfig.toml、hooks、MCP、スキル、AGENTS.md）"
             }
@@ -195,10 +203,11 @@ impl Provider {
         }
     }
 
-    fn credential_name(self) -> &'static str {
+    fn credential_name(self) -> Option<&'static str> {
         match self {
-            Self::Codex => "OPENAI_API_KEY",
-            Self::Claude => "ANTHROPIC_API_KEY",
+            Self::Codex => Some("OPENAI_API_KEY"),
+            Self::Claude => Some("ANTHROPIC_API_KEY"),
+            Self::Command => None,
         }
     }
 }
@@ -224,6 +233,7 @@ enum LaunchMode {
 }
 
 struct Launch<'a> {
+    args: &'a [String],
     mode: LaunchMode,
     model: Option<&'a str>,
     allow_file_reads: bool,
@@ -242,6 +252,7 @@ struct Launch<'a> {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     provider: Provider,
+    args: Option<Vec<String>>,
     executable: PathBuf,
     workspace: PathBuf,
     model: Option<String>,
@@ -258,6 +269,8 @@ struct ConfigFile {
     resume_session: Option<String>,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    worker_hooks: bool,
     max_parallel: Option<usize>,
     #[serde(default)]
     workspaces: Vec<WorkspaceFile>,
@@ -265,6 +278,8 @@ struct ConfigFile {
     dispatcher_item: Option<i64>,
     #[serde(default)]
     dispatcher_auto: bool,
+    #[serde(default)]
+    inbox_review: bool,
     /// A display name for the agent in item details.
     name: Option<String>,
 }
@@ -276,6 +291,8 @@ struct WorkspaceFile {
     path: PathBuf,
     #[serde(default)]
     worktree: bool,
+    #[serde(default)]
+    worker: bool,
 }
 
 /// A workspace an item may choose by name (`meta ID REV workspace NAME`).
@@ -292,6 +309,7 @@ const MAX_WORKSPACES: usize = 32;
 #[derive(Clone)]
 pub struct Config {
     provider: Provider,
+    args: Vec<String>,
     executable: PathBuf,
     executable_metadata: Metadata,
     workspace: PathBuf,
@@ -304,6 +322,7 @@ pub struct Config {
     session_mode: SessionMode,
     resume_session: Option<String>,
     background: bool,
+    worker_hooks: bool,
     max_parallel: usize,
     /// Where Claude Code keeps transcripts (`projects/*/<session>.jsonl`).
     claude_home: Option<PathBuf>,
@@ -314,11 +333,13 @@ pub struct Config {
     /// sends without the confirmation screen.
     dispatcher_item: Option<i64>,
     dispatcher_auto: bool,
+    pub inbox_review: bool,
     name: Option<String>,
     workspaces: Vec<Candidate>,
     /// Set once the configuration is resolved for an item.
     workspace_name: Option<String>,
     worktree: Option<String>,
+    plan: Option<worktree::Plan>,
 }
 
 /// Upper bound for `max_parallel`.
@@ -327,6 +348,7 @@ const MAX_PARALLEL: usize = 16;
 const SESSION_WARNING: &str = "保存型: CLIの既定プロフィールに履歴を保存します。再開時は、今回の入力以外に以前の会話やツール出力も送信対象になり得ます。";
 pub const TRUST_WARNING: &str = "実験機能: 公式CLIと信頼できる環境のみ。CLIや管理設定はプレビューにない情報を読み取り、送信できる場合があります。";
 pub const TRUSTED_WARNING: &str = "信頼する起動: あなたの普通の設定で公式CLIを起動します。書く・pushする・外に出す操作ができるかは、CLIの権限の設定とあなたのhooksで決まります。lazygtdは隔離しません。";
+const COMMAND_WARNING: &str = "信頼する起動: 指定したコマンドはあなたの権限で動き、ファイルの変更や外部送信ができます。lazygtdは隔離しません。";
 
 /// Accept a rules file only if it is a regular local file that nobody but
 /// its owner (the current user) can change.
@@ -370,14 +392,14 @@ fn workspace_dir(path: &Path) -> Result<PathBuf> {
     Ok(workspace)
 }
 
-fn display_safe(path: &Path) -> bool {
-    !path.to_string_lossy().chars().any(|c| {
+fn display_safe(text: &str) -> bool {
+    !text.chars().any(|c| {
         c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
     })
 }
 
 fn local_launch_path(path: &Path) -> bool {
-    if !path.is_absolute() || !display_safe(path) {
+    if !path.is_absolute() || !display_safe(&path.to_string_lossy()) {
         return false;
     }
     #[cfg(windows)]
@@ -455,7 +477,7 @@ fn controlled_env(
     let mut kept = COMMON_ENV
         .iter()
         .copied()
-        .chain([provider.credential_name()])
+        .chain(provider.credential_name())
         .filter_map(|name| get(name).map(|value| (name, value)))
         .collect::<Vec<_>>();
     // Never give providers an inherited PATH, proxies, endpoint overrides,
@@ -480,12 +502,22 @@ fn controlled_env(
 }
 
 impl Config {
+    pub fn worker_names(&self) -> impl Iterator<Item = &str> {
+        self.workspaces
+            .iter()
+            .filter(|w| w.worktree && matches!(self.provider, Provider::Codex))
+            .map(|w| w.name.as_str())
+    }
+
     pub fn destination(&self) -> String {
         format!(
             "{}{} / {} / {}{}{} / {}{}",
             self.provider.name(),
             if self.trusted() { " (trusted)" } else { "" },
-            self.model.as_deref().unwrap_or("default model"),
+            match self.provider {
+                Provider::Command => self.name.as_deref().unwrap_or("stdin → stdout"),
+                _ => self.model.as_deref().unwrap_or("default model"),
+            },
             self.workspace_name
                 .as_ref()
                 .map(|name| format!("{name}: "))
@@ -526,37 +558,54 @@ impl Config {
     /// Lines shown before every launch: the preview, the TUI confirmation and
     /// `agent-preview` all use this, so a trusted launch is never silent.
     pub fn launch_summary(&self) -> String {
-        if !self.trusted() {
-            return if self.allow_file_reads {
-                "CLIのファイル読み取り: 有効".into()
-            } else {
-                "CLIのファイル読み取り: 無効を要求".into()
-            };
-        }
-        let permission = match (self.provider, self.permission_mode.as_deref()) {
-            (Provider::Claude, mode) => format!("--permission-mode {}", mode.unwrap_or("default")),
-            (Provider::Codex, Some(mode)) => format!("--sandbox {mode}"),
-            (Provider::Codex, None) => "CLIの設定のまま".into(),
-        };
         let background = if self.background {
+            let method = match self.provider {
+                Provider::Codex if self.plan.is_some() => "Codex 実装 worker・許可はこの画面で確認",
+                Provider::Codex => "lazygtd が codex exec の結果を記録",
+                _ => "claude agents の一覧で完了を確認",
+            };
             format!(
-                "\nバックグラウンド: 有効（同時に {} 件まで。終わりは `claude agents` の一覧で見つける）",
+                "\nバックグラウンド: 有効（同時に {} 件まで。{method}）",
                 self.max_parallel
             )
         } else {
             String::new()
         };
+        if !self.trusted() {
+            let reads = if self.allow_file_reads {
+                "有効"
+            } else {
+                "無効を要求"
+            };
+            return format!("CLIのファイル読み取り: {reads}{background}");
+        }
+        let environment = if self.inherit_env {
+            "起動した端末のものをすべて引き継ぐ"
+        } else {
+            "絞って渡す"
+        };
+        let hooks = if self.worker_hooks {
+            "\nworker hooks: 許可の確認と進捗を lazygtd に渡す"
+        } else {
+            ""
+        };
+        let permission = match (self.provider, self.permission_mode.as_deref()) {
+            (Provider::Command, _) => {
+                return format!(
+                    "引数: {}\n環境変数: {environment}",
+                    serde_json::json!(self.args)
+                );
+            }
+            (Provider::Claude, mode) => format!("--permission-mode {}", mode.unwrap_or("default")),
+            (Provider::Codex, Some(mode)) => format!("--sandbox {mode}"),
+            (Provider::Codex, None) => "CLIの設定のまま".into(),
+        };
         format!(
-            "{TRUSTED_WARNING}\n読む設定: {}\n権限: {permission}\n決まりのファイル: {}\n環境変数: {}{background}",
+            "{TRUSTED_WARNING}\n読む設定: {}\n権限: {permission}\n決まりのファイル: {}\n環境変数: {environment}{background}{hooks}",
             self.provider.settings_read(),
             self.rules_file
                 .as_ref()
                 .map_or_else(|| "無し".into(), |path| path.display().to_string()),
-            if self.inherit_env {
-                "起動した端末のものをすべて引き継ぐ"
-            } else {
-                "絞って渡す"
-            },
         )
     }
 
@@ -577,13 +626,58 @@ impl Config {
         }))
     }
 
+    /// Only the private work profile can opt into a default. Never search
+    /// the current directory, project or the parent of an arbitrary --db.
+    pub fn work_default(path: &Path) -> Result<Option<Self>> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() => {
+                return Err(
+                    "default agent.json must be a regular file; use --no-agent to skip it".into(),
+                );
+            }
+            _ => {}
+        }
+        rules_file(path)
+            .and_then(|p| Self::load(&p))
+            .map(Some)
+            .map_err(|e| {
+                format!(
+                    "{}: {e}; use --no-agent to skip this configuration",
+                    path.display()
+                )
+                .into()
+            })
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut bytes = Vec::new();
         File::open(path)?.take(16385).read_to_end(&mut bytes)?;
         if bytes.len() > 16384 {
             return Err("agent config exceeds 16 KiB".into());
         }
-        let config: ConfigFile = serde_json::from_slice(&bytes)?;
+        Self::from_file(serde_json::from_slice(&bytes)?)
+    }
+
+    fn from_file(config: ConfigFile) -> Result<Self> {
+        if matches!(config.provider, Provider::Command) {
+            if config.mode != LaunchMode::Trusted {
+                return Err("provider: command requires mode: trusted".into());
+            }
+            if config.session_mode != SessionMode::Ephemeral
+                || config.model.is_some()
+                || config.permission_mode.is_some()
+                || config.rules_file.is_some()
+            {
+                return Err("command supports only ephemeral runs without model, permission_mode or rules_file; use args for CLI options".into());
+            }
+            if config.args.iter().flatten().any(|arg| !display_safe(arg)) {
+                return Err("command args cannot contain display control characters".into());
+            }
+        } else if config.args.is_some() {
+            return Err("args requires provider: command".into());
+        }
         if let Some(id) = &config.resume_session {
             if config.session_mode != SessionMode::Persist {
                 return Err("resume_session requires session_mode: persist".into());
@@ -591,6 +685,13 @@ impl Config {
             if !sessions::valid_id(id) {
                 return Err("resume_session must be a canonical lowercase UUID".into());
             }
+        }
+        if config.worker_hooks
+            && (cfg!(windows)
+                || !matches!(config.provider, Provider::Claude)
+                || config.mode != LaunchMode::Trusted)
+        {
+            return Err("worker_hooks requires trusted Claude Code on Unix".into());
         }
         let workspace = workspace_dir(&config.workspace)?;
         if config.workspaces.len() > MAX_WORKSPACES {
@@ -606,11 +707,33 @@ impl Config {
             if workspaces.iter().any(|c| c.name == candidate.name) {
                 return Err(format!("workspace {} is listed twice", candidate.name).into());
             }
-            if candidate.worktree
+            if candidate.worker
+                && (!candidate.worktree || !matches!(config.provider, Provider::Codex))
+            {
+                return Err("worker requires a Codex worktree".into());
+            }
+            if candidate.worktree && matches!(config.provider, Provider::Codex) {
+                if !config.background
+                    || config.resume_session.is_some()
+                    || config.dispatcher_auto
+                    || config.permission_mode.as_deref() == Some("read-only")
+                    || (!candidate.worker && config.mode != LaunchMode::Trusted)
+                {
+                    return Err("Codex worktrees need background: true and worker: true or trusted mode; no read-only permission, automatic dispatcher or explicit resume".into());
+                }
+            } else if candidate.worktree
                 && (!matches!(config.provider, Provider::Claude)
                     || config.mode != LaunchMode::Trusted)
             {
                 return Err("worktree requires provider: claude and mode: trusted".into());
+            }
+            // A checkout may be absent on another machine. Never fall back
+            // to a different directory for an item that explicitly names it.
+            if candidate.worker
+                && local_launch_path(&candidate.path)
+                && !candidate.path.try_exists()?
+            {
+                continue;
             }
             workspaces.push(Candidate {
                 name: candidate.name.clone(),
@@ -629,7 +752,7 @@ impl Config {
             return Err("invalid model name".into());
         }
         if !local_launch_path(&config.executable) {
-            return Err("agent executable must be an absolute path to an official CLI".into());
+            return Err("agent executable must be an absolute path".into());
         }
         let executable = config.executable.canonicalize()?;
         let executable_metadata = executable_metadata(&executable)?;
@@ -663,9 +786,12 @@ impl Config {
                 }
             }
         }
-        if config.background {
+        if config.background && !matches!(config.provider, Provider::Codex) {
             if !matches!(config.provider, Provider::Claude) || config.mode != LaunchMode::Trusted {
-                return Err("background requires provider: claude and mode: trusted".into());
+                return Err(
+                    "background requires provider: claude and mode: trusted, or provider: codex"
+                        .into(),
+                );
             }
             if config.session_mode != SessionMode::Persist {
                 return Err(
@@ -681,22 +807,19 @@ impl Config {
             Some(n) if (1..=MAX_PARALLEL).contains(&n) => n,
             Some(_) => return Err(format!("max_parallel must be 1 to {MAX_PARALLEL}").into()),
         };
-        let claude_home = config
-            .inherit_env
-            .then(|| env::var_os("CLAUDE_CONFIG_DIR"))
-            .flatten()
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(|home| PathBuf::from(home).join(".claude"))
-            })
-            .filter(|path| path.is_absolute());
+        let claude_home = match config.provider {
+            Provider::Claude => crate::progress::claude_home(config.inherit_env),
+            _ => None,
+        };
         let on_approval = config
             .on_approval
             .as_deref()
             .map(approval_hook_path)
             .transpose()?;
         if let Some(id) = config.dispatcher_item {
+            if config.inbox_review {
+                return Err("choose either inbox_review or dispatcher_item".into());
+            }
             if id < 1 {
                 return Err("dispatcher_item must be an item ID".into());
             }
@@ -708,14 +831,17 @@ impl Config {
         } else if config.dispatcher_auto {
             return Err("dispatcher_auto requires dispatcher_item".into());
         }
-        if config.name.as_deref().is_some_and(|name| {
-            name.trim().is_empty() || name.len() > 80 || name.chars().any(char::is_control)
-        }) {
+        if config
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty() || name.len() > 80 || !display_safe(name))
+        {
             return Err("name must be 1-80 characters without control characters".into());
         }
         let rules_file = config.rules_file.as_deref().map(rules_file).transpose()?;
         let config = Self {
             provider: config.provider,
+            args: config.args.unwrap_or_default(),
             executable,
             executable_metadata,
             workspace: workspace.clone(),
@@ -728,16 +854,19 @@ impl Config {
             session_mode: config.session_mode,
             resume_session: config.resume_session,
             background: config.background,
+            worker_hooks: config.worker_hooks,
             max_parallel,
             claude_home,
             default_workspace: workspace.clone(),
             on_approval,
             dispatcher_item: config.dispatcher_item,
             dispatcher_auto: config.dispatcher_auto,
+            inbox_review: config.inbox_review,
             name: config.name,
             workspaces,
             workspace_name: None,
             worktree: None,
+            plan: None,
         };
         config.session_request()?;
         config.verify_launch_paths()?;
@@ -760,17 +889,26 @@ impl Config {
     }
 
     fn choose(&self, candidate: &Candidate) -> Self {
-        Self {
+        let mut config = Self {
             workspace: candidate.path.clone(),
             workspace_name: Some(candidate.name.clone()),
+            plan: None,
             ..self.clone()
+        };
+        if candidate.worktree && matches!(self.provider, Provider::Codex) {
+            config.mode = LaunchMode::Trusted;
+            config.permission_mode = Some("workspace-write".into());
+            config.session_mode = SessionMode::Persist;
+            config.allow_file_reads = false;
+            config.inherit_env = false;
         }
+        config
     }
 
     /// The configuration for one item: its chosen workspace candidate, or the
     /// default `workspace` when it chose none. A name that is not a candidate
     /// is refused rather than guessed.
-    pub fn for_item(&self, item: &Item) -> Result<Self> {
+    fn for_item(&self, item: &Item, store: &dyn Store) -> Result<Self> {
         let Some(name) = item.planning.workspace.as_deref() else {
             return Ok(Self {
                 workspace: self.default_workspace.clone(),
@@ -787,6 +925,13 @@ impl Config {
         let mut config = self.choose(candidate);
         config.worktree = candidate.worktree.then(|| format!("lazygtd-{}", item.id));
         config.verify_launch_paths()?;
+        if candidate.worktree && matches!(self.provider, Provider::Codex) {
+            let db = store.db_path().ok_or("worktree requires a database file")?;
+            let plan = worktree::Plan::new(&candidate.path, &db, item.id)?;
+            config.workspace = plan.path.clone();
+            config.worktree = Some(plan.branch.clone());
+            config.plan = Some(plan);
+        }
         Ok(config)
     }
 
@@ -866,6 +1011,9 @@ impl Config {
         if self.provider.name() != selected {
             return Err("review option must match the configured provider".into());
         }
+        if self.background {
+            return Err("live review requires a foreground run".into());
+        }
         if self.session_mode != SessionMode::Ephemeral || self.allow_file_reads || self.trusted() {
             return Err(
                 "live review requires a read-only, ephemeral configuration with file tools disabled".into(),
@@ -876,7 +1024,10 @@ impl Config {
         cmd.env_clear()
             .envs(controlled_env(self.provider, |name| env::var_os(name)))
             .current_dir(&self.workspace);
-        let key = self.provider.credential_name();
+        let key = self
+            .provider
+            .credential_name()
+            .ok_or("live review requires a built-in provider")?;
         if !cmd
             .get_envs()
             .any(|(name, value)| name == key && value.is_some_and(|value| !value.is_empty()))
@@ -888,7 +1039,10 @@ impl Config {
 
     fn command(&self) -> Result<Command> {
         self.verify_launch_paths()?;
-        let cmd = self.provider.command(&self.executable, &self.launch(None));
+        let mut cmd = self.provider.command(&self.executable, &self.launch(None));
+        if self.worker_hooks {
+            worker_hook::install(&mut cmd)?;
+        }
         Ok(self.environment(cmd))
     }
 
@@ -906,6 +1060,9 @@ impl Config {
         let mut cmd = self
             .provider
             .command(&self.executable, &self.launch(Some(name)));
+        if self.worker_hooks {
+            worker_hook::install(&mut cmd)?;
+        }
         cmd.arg("--").arg(prompt);
         Ok(self.environment(cmd))
     }
@@ -917,15 +1074,22 @@ impl Config {
         // trusted launch to keep the whole environment.
         let persisted = self.session_mode != SessionMode::Ephemeral;
         if self.inherit_env {
-            if persisted {
-                cmd.env_remove(self.provider.credential_name());
+            if persisted && let Some(key) = self.provider.credential_name() {
+                cmd.env_remove(key);
             }
         } else {
             cmd.env_clear().envs(controlled_env(self.provider, |name| {
-                (!persisted || name != self.provider.credential_name())
+                (!persisted || Some(name) != self.provider.credential_name())
                     .then(|| env::var_os(name))
                     .flatten()
             }));
+        }
+        // Only the run with the injected permission hook owns its replies.
+        // Do not leak a parent's opt-in into other agent launches.
+        if self.worker_hooks {
+            cmd.env("LAZYGTD_WORKER_HOOKS", "1");
+        } else {
+            cmd.env_remove("LAZYGTD_WORKER_HOOKS");
         }
         cmd.current_dir(&self.workspace);
         cmd
@@ -933,7 +1097,7 @@ impl Config {
 
     /// The task list of a run's Claude Code session, if it can be read.
     pub fn progress(&self, run: &crate::store::AgentRun) -> Option<crate::progress::Progress> {
-        if !matches!(self.provider, Provider::Claude) {
+        if !matches!(self.provider, Provider::Claude) || run.provider != "claude" {
             return None;
         }
         let session = run
@@ -948,6 +1112,22 @@ impl Config {
         self.name.as_deref().unwrap_or(self.provider.name())
     }
 
+    pub fn run_name<'a>(&'a self, run: &'a crate::store::AgentRun) -> &'a str {
+        if run.provider == self.provider.name() {
+            self.display_name()
+        } else {
+            &run.provider
+        }
+    }
+
+    pub fn warning(&self) -> &'static str {
+        if matches!(self.provider, Provider::Command) {
+            COMMAND_WARNING
+        } else {
+            TRUST_WARNING
+        }
+    }
+
     pub fn dispatcher_item(&self) -> Option<i64> {
         self.dispatcher_item
     }
@@ -960,12 +1140,13 @@ impl Config {
         self.on_approval.as_deref()
     }
 
-    pub fn background(&self) -> bool {
-        self.background
+    pub fn polls_background(&self) -> bool {
+        self.background && matches!(self.provider, Provider::Claude)
     }
 
     fn launch<'a>(&'a self, background: Option<&'a str>) -> Launch<'a> {
         Launch {
+            args: &self.args,
             mode: self.mode,
             model: self.model.as_deref(),
             allow_file_reads: self.allow_file_reads,
@@ -984,8 +1165,10 @@ impl Config {
 /// the dispatcher item the session it used last, so it keeps one
 /// conversation unless `resume_session` names one.
 pub fn resolve(store: &dyn Store, item: &Item, config: &Config) -> Result<Config> {
-    let resolved = config.for_item(item)?;
-    if resolved.dispatcher_item == Some(item.id) && resolved.resume_session.is_none() {
+    let resolved = config.for_item(item, store)?;
+    if (resolved.plan.is_some() || resolved.dispatcher_item == Some(item.id))
+        && resolved.resume_session.is_none()
+    {
         let workspace = resolved
             .workspace
             .to_str()
@@ -1003,19 +1186,24 @@ pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
     if let Some(scope) = config.session_request()? {
         store.check_session(id, config.provider.name(), scope)?;
     }
+    let trusted_warning = match config.provider {
+        Provider::Command => COMMAND_WARNING,
+        _ => TRUSTED_WARNING,
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "provider": config.provider, "workspace": config.workspace, "model": config.model,
             "id": id, "revision": item.revision, "assignee": item.assignee, "prompt": store.agent_prompt(id)?,
-            "workspace_name": config.workspace_name, "worktree": config.worktree,
+            "workspace_name": config.workspace_name, "worktree": config.worktree, "worker":config.plan.is_some(), "steer":item.agent_active && config.plan.is_some(),
             "executable": config.executable, "allow_file_reads": config.allow_file_reads(),
-            "mode": config.mode_name(), "warning": TRUST_WARNING,
-            "trusted_warning": config.trusted().then_some(TRUSTED_WARNING),
+            "args": config.args,"worker_hooks":config.worker_hooks,
+            "mode": config.mode_name(), "warning": config.warning(),
+            "trusted_warning": config.trusted().then_some(trusted_warning),
             "settings": if config.trusted() { config.provider.settings_read() } else { "none (safe mode)" },
             "permission_mode": config.trusted().then(|| config.permission_mode.as_deref().unwrap_or(match config.provider {
                 Provider::Claude => "default",
-                Provider::Codex => "cli config",
+                Provider::Codex | Provider::Command => "cli config",
             })),
             "rules_file": config.rules_file, "inherit_env": config.inherit_env,
             "session_mode": config.session_mode, "resume_session": config.resume_session,
@@ -1051,7 +1239,14 @@ pub fn run_verified(
     config: &Config,
     expected: Option<&str>,
 ) -> Result<Option<crate::store::AgentRun>> {
-    let config = &resolve(store, &store.show(id)?, config)?;
+    let resolved = resolve(store, &store.show(id)?, config)?;
+    if config.plan.is_some()
+        && (resolved.workspace != config.workspace
+            || resolved.resume_session != config.resume_session)
+    {
+        return Err("worker target changed; preview again".into());
+    }
+    let config = &resolved;
     if let Some(expected) = expected
         && store.agent_prompt(id)? != expected
     {
@@ -1060,6 +1255,11 @@ pub fn run_verified(
     let scope = config.session_request()?;
     if let Some(scope) = scope {
         store.check_session(id, config.provider.name(), scope)?;
+    }
+    if config.plan.is_some() && store.show(id)?.agent_active {
+        let prompt = store.agent_prompt(id)?;
+        store.steer(id, rev, &config.workspace, expected.unwrap_or(&prompt))?;
+        return Ok(store.latest_run(id)?);
     }
     if config.background {
         let (run, name) = store.start_background_run(
@@ -1167,7 +1367,9 @@ pub fn deliver(
                 format!("the asking run used {provider}; use a {provider} configuration").into(),
             );
         }
-        let config = config.for_item(&store.show(id)?)?.resuming(&native)?;
+        let config = config
+            .for_item(&store.show(id)?, store)?
+            .resuming(&native)?;
         if config.workspace.to_str() != Some(workspace.as_str()) {
             return Err(
                 "the item's workspace differs from the asking run's; choose it again".into(),
@@ -1241,7 +1443,7 @@ fn run_env(store: &dyn Store, id: i64, run: i64) -> Vec<(&'static str, OsString)
 
 /// How long the CLI's own launch, list and remove commands may take.
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
-/// Prompts are passed on the command line for a background launch.
+/// Claude Code passes the background prompt on the command line.
 const BACKGROUND_PROMPT_LIMIT: usize = 100_000;
 
 fn launch_background(
@@ -1252,6 +1454,13 @@ fn launch_background(
     config: &Config,
     expected: Option<&str>,
 ) -> Result<Option<crate::store::AgentRun>> {
+    if matches!(config.provider, Provider::Codex) {
+        let started = codex_background::start(store, id, run, config, expected);
+        if let Err(error) = &started {
+            store.finish_run(run, "failed", &error.to_string())?;
+        }
+        return started;
+    }
     let result = (|| -> Result<(String, Option<String>)> {
         let input = store.run_input(run)?;
         if expected.is_some_and(|approved| approved != input) {
@@ -1334,8 +1543,11 @@ fn list_sessions(config: &Config) -> Result<Vec<Listed>> {
 /// stopped session ends its run with the last reply from its transcript.
 /// Returns how many runs ended.
 pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> {
+    if !config.polls_background() {
+        return Ok(0);
+    }
     let runs = store.background_runs()?;
-    if runs.is_empty() || !config.background {
+    if runs.is_empty() {
         return Ok(0);
     }
     let listed = list_sessions(config)?;
@@ -1431,11 +1643,12 @@ fn last_reply(home: &Path, session: &str) -> Option<String> {
 /// Remove a finished background run's session with the CLI's own command.
 /// lazygtd never deletes the workspace itself.
 pub fn cleanup(store: &mut dyn Store, id: i64, run: i64, config: &Config) -> Result<()> {
-    if !config.background {
-        return Err("agent-cleanup needs a configuration with background: true".into());
+    if !config.polls_background() {
+        return Err("agent-cleanup needs a Claude configuration with background: true; Codex workers exit automatically".into());
     }
     let bg = store
         .background_run(id, run)?
+        .filter(|bg| bg.provider == "claude")
         .ok_or("no background run with this id on this item")?;
     if bg.running {
         return Err("the run is still running; wait for it to finish".into());
@@ -1507,10 +1720,12 @@ impl Stream {
             (Provider::Codex, "thread.started") | (Provider::Claude, "system")
                 if matches!(provider, Provider::Codex) || v["subtype"] == "init" =>
             {
-                match provider {
-                    Provider::Codex => self.observe_session(v["thread_id"].as_str()),
-                    Provider::Claude => self.observe_session(v["session_id"].as_str()),
-                }
+                let field = if matches!(provider, Provider::Codex) {
+                    "thread_id"
+                } else {
+                    "session_id"
+                };
+                self.observe_session(v[field].as_str());
                 Some("connected")
             }
             (Provider::Codex, "turn.started") => Some("working"),
@@ -1661,6 +1876,7 @@ fn execute_with_timeout(
     let deadline = Instant::now() + timeout;
     let result = (|| {
         let mut stream = Stream::default();
+        let mut report = Vec::new();
         let mut last = "";
         loop {
             // recv_timeout with a constantly nonempty queue can keep returning
@@ -1682,7 +1898,15 @@ fn execute_with_timeout(
                     ));
                 }
             };
-            if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            if matches!(provider, Provider::Command) {
+                if report.len() + bytes.len() > 1_048_576 {
+                    return Err(io::Error::other("command output exceeded 1 MiB"));
+                }
+                if report.is_empty() {
+                    progress("reporting")?;
+                }
+                report.extend_from_slice(&bytes);
+            } else if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(activity) = stream.accept(provider, &v)
                 && activity != last
             {
@@ -1702,6 +1926,12 @@ fn execute_with_timeout(
             }
             thread::sleep(Duration::from_millis(50));
         };
+        if matches!(provider, Provider::Command) {
+            stream.result = Some(clean(
+                std::str::from_utf8(&report).map_err(io::Error::other)?,
+            ));
+            stream.success = true;
+        }
         if !status.success() || !stream.success || stream.error {
             return Err(io::Error::other(format!(
                 "{} did not return a successful report ({status}); check CLI login/version and permissions",
@@ -1764,19 +1994,25 @@ mod tests {
             assert!(
                 values
                     .iter()
-                    .any(|(name, _)| *name == provider.credential_name())
+                    .any(|(name, _)| Some(*name) == provider.credential_name())
             );
             assert!(
                 values
                     .iter()
                     .filter(|(_, value)| value == "fixture-only")
-                    .all(|(name, _)| *name == "HOME" || *name == provider.credential_name())
+                    .all(|(name, _)| *name == "HOME" || Some(*name) == provider.credential_name())
             );
         }
+        assert!(
+            controlled_env(Provider::Command, env)
+                .iter()
+                .all(|(name, _)| !name.ends_with("_API_KEY"))
+        );
     }
 
     fn launch(mode: LaunchMode, allow_file_reads: bool) -> Launch<'static> {
         Launch {
+            args: &[],
             mode,
             model: None,
             allow_file_reads,

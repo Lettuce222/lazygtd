@@ -2,9 +2,8 @@
 //! what was said with it and what it does now, and Enter writes to it.
 //!
 //! Words go through the store like any reply: onto the item the agent holds,
-//! or onto a new one, where the orchestrator's watcher picks them up and
-//! hands them over. Nothing is sent to a session from here, and a message is
-//! never an approval.
+//! or onto a new one. Direct runs require the same confirmation as in the
+//! boxes. An external orchestrator can also collect messages from the store.
 use super::*;
 use agent_log::Voice;
 use agent_pane::{ORCHESTRATOR, Row, Who, bound_worker};
@@ -46,12 +45,27 @@ pub(super) struct AgentDetail {
 }
 
 impl Desk {
+    /// Only the optional external session view groups items by worker.
+    pub(super) fn direct_dispatch(&self) -> bool {
+        self.agent_config.is_some() || self.agent_watch.is_none()
+    }
+
     pub(super) fn agent_rows(&self) -> Vec<Row> {
         let sessions = match &self.agent_list {
             Some(Ok(list)) => Some(list.as_slice()),
             _ => None,
         };
-        agent_pane::rows(&self.open, sessions)
+        let mut rows = agent_pane::rows(&self.open, sessions, self.direct_dispatch());
+        if self.agent_config.is_some() {
+            rows.push(Row {
+                who: Who::Intake,
+                phase: agent_pane::Phase::Idle,
+                item: None,
+                more: 0,
+                session: None,
+            });
+        }
+        rows
     }
 
     /// The agent picked in the pane, while the pane has the focus.
@@ -135,6 +149,16 @@ impl Desk {
             KeyCode::Char('k') | KeyCode::Up => self.move_agent(false, true),
             KeyCode::Char(' ') => self.scroll_detail(true, self.detail_page),
             KeyCode::Char('g') => self.open_agent_item(),
+            KeyCode::Char('N') if self.agent_config.is_some() => {
+                self.mode = Mode::Tell(Who::Intake, Draft::default());
+            }
+            KeyCode::Char('s') if self.agent_config.is_some() => {
+                if let Some(row) = self.picked_agent()
+                    && let Some(item) = self.talk_item(&row)
+                {
+                    self.confirm_send(item.id);
+                }
+            }
             KeyCode::Enter => self.write_to_agent(),
             KeyCode::Esc => self.leave_agents(),
             // The pane sits before the first box.
@@ -181,11 +205,53 @@ impl Desk {
         };
     }
 
-    /// Write to an agent that holds no item: a new one is made for the words,
-    /// bound to the worker so the orchestrator forwards them to it.
+    /// Create a standalone request, or bind a conversation to a watched session.
     pub(super) fn tell_agent(&mut self, who: &Who, text: &str) -> Result<Item, StoreError> {
-        let (title, talk);
+        let (title, talk): (String, String);
         let new = match who {
+            Who::Run(_) => return Err(StoreError::Invalid("項目が見つかりません")),
+            Who::Intake => {
+                let request = text.trim();
+                let (meta, text) = match request
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((request, ""))
+                {
+                    ("/work", rest) => {
+                        let (name, task) = rest.trim().split_once(char::is_whitespace).ok_or(
+                            StoreError::Invalid("/work 作業場所名 依頼文 の順で入力してください"),
+                        )?;
+                        if !self
+                            .agent_config
+                            .as_ref()
+                            .is_some_and(|config| config.worker_names().any(|n| n == name))
+                        {
+                            return Err(StoreError::Invalid(
+                                "登録済みの実装用 worktree を指定してください",
+                            ));
+                        }
+                        ((planning::PlanField::Workspace, name), task.trim())
+                    }
+                    _ => ((planning::PlanField::Source, "lazygtd:request"), text),
+                };
+                title = text
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(60)
+                    .collect();
+                store::NewTalk {
+                    title: &title,
+                    body: "",
+                    box_id: "waiting",
+                    assignee: "agent",
+                    instructions: "",
+                    meta,
+                    text,
+                }
+            }
             Who::Worker(name) => {
                 let first = text.trim().lines().next().unwrap_or_default();
                 let first: String = first.chars().filter(|c| !c.is_control()).collect();
@@ -206,7 +272,7 @@ impl Desk {
             }
             // Kept out of Next Actions and Waiting For: a reply brings it up
             // there until it is read.
-            Who::Orchestrator | Who::Run => store::NewTalk {
+            Who::Orchestrator => store::NewTalk {
                 title: "窓口との会話",
                 body: TALK_BODY,
                 box_id: "reference",
@@ -223,6 +289,17 @@ impl Desk {
     /// in its place. Not while typing, so the words keep their agent.
     pub(super) fn settle_agent(&mut self) {
         if !self.agents.on || self.mode != Mode::Desk || self.picked_agent().is_some() {
+            return;
+        }
+        // Follow a completed direct run to its reply instead of silently
+        // selecting the next queued task in the middle of a conversation.
+        if let Some(Who::Run(id)) = self.agents.who
+            && self
+                .open
+                .iter()
+                .any(|item| item.id == id && item.agent_review)
+        {
+            self.focus_held(id);
             return;
         }
         let rows = self.agent_rows();
@@ -285,12 +362,14 @@ impl Desk {
             .map(|item| self.store.conversation(item.id).unwrap_or_default())
             .unwrap_or_default();
         let run = item
-            .filter(|_| row.who == Who::Run)
+            .filter(|item| item.agent_active)
             .and_then(|item| self.store.latest_run(item.id).ok().flatten());
-        let name = self
-            .agent_config
-            .as_ref()
-            .map_or("エージェント", agent::Config::display_name);
+        let name = match (self.agent_config.as_ref(), run.as_ref()) {
+            (Some(config), Some(run)) => config.run_name(run),
+            (None, Some(run)) => &run.provider,
+            (Some(config), None) => config.display_name(),
+            (None, None) => "エージェント",
+        };
         agent_row(row, item, &messages, run.as_ref(), name, now, self.spin)
     }
 
@@ -298,6 +377,29 @@ impl Desk {
     /// the user's words stand) and what its session said, in order, then what
     /// it does now.
     pub(super) fn agent_detail(&self, row: &Row) -> AgentDetail {
+        if row.who == Who::Intake
+            && let Some(config) = &self.agent_config
+        {
+            let names = config.worker_names().collect::<Vec<_>>();
+            let how = if let Some(first) = names.first() {
+                format!(
+                    "実装は /work {first} 依頼文 の形式で入力します。\n作業場所: {}\n専用の Git worktree で実装します。通常の相談は依頼文だけで送れます。",
+                    names.join("、")
+                )
+            } else {
+                "Enter で依頼を書き、送信前に内容を確認します。続きはその項目で Enter を押します。"
+                    .into()
+            };
+            return AgentDetail {
+                title: format!(
+                    "{} に新しく依頼する\n\n{}",
+                    config.display_name(),
+                    config.destination()
+                ),
+                turns: vec![(false, "依頼の書き方".into(), how)],
+                unread: None,
+            };
+        }
         let now = unix_now();
         let name = agent_name(&row.who);
         let session = row.session.as_ref();
@@ -326,6 +428,7 @@ impl Desk {
             .filter(|(read, _)| Some(read.as_str()) == id)
             .map(|(_, log)| log);
         let note = match (&self.agent_watch, id, log) {
+            _ if matches!(row.who, Who::Run(_)) => None,
             (_, _, Some(Ok(_))) => None,
             (_, _, Some(Err(e))) => Some(format!("セッションの会話を読めません: {e}")),
             (None, ..) => {
@@ -417,8 +520,10 @@ impl Desk {
             return ("エージェントを選ぶと入力できます".into(), None);
         };
         let how = match (&row.who, self.talk_item(&row)) {
+            (Who::Intake, _) => "依頼ごとに新しい項目を作ります".to_owned(),
             (Who::Orchestrator, _) => "項目「窓口との会話」に入り、窓口が受け取ります".to_owned(),
-            (Who::Run, _) => "項目の会話に入ります".to_owned(),
+            (Who::Run(_), Some(item)) if item.pending_message => self.queue_hint().into(),
+            (Who::Run(_), _) => "項目の会話に入ります".to_owned(),
             (_, Some(item)) => format!("#{} の会話に入り、窓口が届けます", item.id),
             (_, None) => "新しい項目を作り、窓口が届けます".to_owned(),
         };
@@ -431,9 +536,10 @@ impl Desk {
 
 pub(super) fn agent_name(who: &Who) -> String {
     match who {
+        Who::Intake => "新しい依頼".into(),
         Who::Orchestrator => "窓口".into(),
         Who::Worker(name) => name.clone(),
-        Who::Run => "エージェント".into(),
+        Who::Run(_) => "エージェント".into(),
     }
 }
 
@@ -476,6 +582,176 @@ mod tests {
         assert_eq!(desk.mode, Mode::Desk, "{}", desk.status);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn standalone_desk_previews_new_requests_and_inbox_without_a_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let mut store = Sqlite::open(&dir.path().join("test.db")).unwrap();
+        store.add_with_body("existing", "", "user").unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        assert!(agent::Config::work_default(&path).unwrap().is_none());
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "provider":"codex", "executable":std::env::current_exe().unwrap(),
+                "workspace":dir.path(), "inbox_review":true, "background":true,
+                "workspaces":[{"name":"app","path":dir.path().join("project"),"worktree":true,"worker":true}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("project")).unwrap();
+        desk.agent_config = agent::Config::work_default(&path).unwrap();
+        for invalid in ["/work", "/work app", "/work missing do something"] {
+            assert!(desk.tell_agent(&Who::Intake, invalid).is_err());
+        }
+        desk.tick(Instant::now());
+        assert_eq!(desk.mode, Mode::Desk);
+        press(&mut desk, '0');
+        assert_eq!(desk.picked_agent().unwrap().who, Who::Intake);
+        press(&mut desk, 'N');
+        desk.paste("new request");
+        desk.key(KeyEvent::from(KeyCode::Enter));
+        let Mode::SendConfirm(item, prompt) = &desk.mode else {
+            panic!("{}", desk.status)
+        };
+        let request = item.id;
+        assert_eq!(item.planning.source.as_deref(), Some("lazygtd:request"));
+        assert!(prompt.contains("new request"));
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        assert!(desk.store.show(request).unwrap().pending_message);
+        assert_eq!(desk.picked_agent().unwrap().who, Who::Run(request));
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        let body = format!("{}last note", "context\n".repeat(50));
+        let inbox = desk
+            .store
+            .add_with_body("new inbox", &body, "user")
+            .unwrap();
+        desk.reload().unwrap();
+        desk.tick(Instant::now());
+        let Mode::SendConfirm(item, prompt) = &desk.mode else {
+            panic!("{}", desk.status)
+        };
+        assert_eq!(item.id, inbox.id);
+        assert!(prompt.contains(dispatcher::INBOX_REVIEW) && prompt.contains(&body));
+        let expected = prompt.clone();
+        view_text(&mut desk, 80, 32);
+        assert!(!desk.can_confirm);
+        for _ in 0..6 {
+            press(&mut desk, ' ');
+            let screen = view_text(&mut desk, 80, 32).join("\n");
+            if desk.can_confirm {
+                assert!(screen.contains("last note"), "{screen}");
+                break;
+            }
+        }
+        assert!(desk.can_confirm);
+        view_text(&mut desk, 78, 30);
+        assert!(!desk.can_confirm);
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        desk.tick(Instant::now());
+        assert_eq!(desk.mode, Mode::Desk);
+        assert!(desk.store.conversation(inbox.id).unwrap().is_empty());
+        let run = desk
+            .store
+            .start_run(inbox.id, inbox.revision, "codex")
+            .unwrap();
+        assert_eq!(desk.store.run_input(run).unwrap(), expected);
+        desk.store.finish_run(run, "review", "suggestion").unwrap();
+        let turns = desk.store.conversation(inbox.id).unwrap();
+        assert_eq!(turns[0].body, dispatcher::INBOX_REVIEW);
+        assert_eq!(turns[1].body, "suggestion");
+        desk.reload().unwrap();
+        press(&mut desk, '0');
+        press(&mut desk, 'N');
+        desk.paste("/work app add a test");
+        desk.key(KeyEvent::from(KeyCode::Enter));
+        let Mode::SendConfirm(item, prompt) = &desk.mode else {
+            panic!("{}", desk.status)
+        };
+        assert_eq!(item.planning.workspace.as_deref(), Some("app"));
+        assert_eq!(item.title, "add a test");
+        assert!(!prompt.contains("/work"));
+        let screen = view_text(&mut desk, 135, 50).join("\n");
+        assert!(
+            screen.contains("codex/lazygtd-") && screen.contains("workspace-write"),
+            "{screen}"
+        );
+        assert!(!dir.path().join("worktrees").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_items_can_be_picked_and_sent_directly_after_reopening_with_codex() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let mut store = Sqlite::open(&db).unwrap();
+        let first = store.add_with_body("first", "", "user").unwrap();
+        let second = store.add_with_body("second", "", "user").unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        for id in [first.id, second.id] {
+            desk.focus_item(id);
+            write(&mut desk, &format!("request {id}"));
+            assert!(desk.status.contains("未送信") && desk.status.contains("--agent-config"));
+        }
+        assert_eq!(desk.agent_rows().len(), 2);
+        drop(desk);
+
+        let exe = dir.path().join("codex");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+test "$LAZYGTD_ITEM" = 2 || exit 1
+cat > prompt
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
+echo '{"type":"turn.completed"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("agent.json");
+        fs::write(
+            &path,
+            serde_json::json!({"provider":"codex","executable":exe,"workspace":dir.path()})
+                .to_string(),
+        )
+        .unwrap();
+        let mut desk = Desk::new(Box::new(Sqlite::open(&db).unwrap()), false).unwrap();
+        desk.profile_path = Some(db);
+        desk.agent_config = Some(agent::Config::load(&path).unwrap());
+        press(&mut desk, '0');
+        press(&mut desk, 'j');
+        let screen = view_text(&mut desk, 150, 50).join("\n");
+        assert!(
+            screen.contains("codex #2") && screen.contains("request 2"),
+            "{screen}"
+        );
+        assert!(!screen.contains("窓口") && !screen.contains("--watch-agents"));
+        press(&mut desk, 's');
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        assert!(desk.store.show(2).unwrap().pending_message);
+        assert!(!dir.path().join("prompt").exists());
+        press(&mut desk, 's');
+        let screen = view_text(&mut desk, 150, 50).join("\n");
+        assert!(desk.can_confirm && screen.contains("request 2"), "{screen}");
+        press(&mut desk, 'y');
+        let start = Instant::now();
+        while desk.outgoing.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+            desk.tick(Instant::now());
+        }
+        assert!(desk.store.show(1).unwrap().pending_message);
+        assert_eq!(desk.picked().map(|item| item.id), Some(2));
+        assert!(desk.status.contains("返事が届きました"), "{}", desk.status);
+        assert_eq!(
+            desk.store.conversation(2).unwrap().last().unwrap().body,
+            "answer"
+        );
+    }
+
     /// A desk with a worker on an item, a busy one on none, and the
     /// orchestrator.
     fn desk() -> (Desk, i64) {
@@ -488,6 +764,9 @@ mod tests {
             .instruct(item.id, item.revision, "worker: impl-a", "user")
             .unwrap();
         let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_watch = Some(agent_pane::Watch::for_test());
+        // Keep the supplied listing for the next ticks instead of polling a real CLI.
+        desk.agent_polled = Some(Instant::now());
         desk.agent_list = Some(Ok(vec![
             session(ORCHESTRATOR, false),
             session("impl-a", true),
@@ -550,7 +829,6 @@ mod tests {
 
         let through = desk.store.conversation(item).unwrap()[0].id;
         desk.store.deliver(item, through, "impl-a").unwrap();
-        desk.agent_watch = Some(agent_pane::Watch::for_test());
         let to = Voice::Agent(Some(ORCHESTRATOR.into()));
         let log = agent_log::Log {
             turns: vec![

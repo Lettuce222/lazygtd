@@ -458,8 +458,13 @@ struct Desk {
     /// The send question whose draft is on screen, with that draft's sha256.
     shown_draft: Option<(i64, String)>,
     last_dispatch: Option<Instant>,
+    /// Existing Inbox entries are reviewed on demand. Only prompt once
+    /// for each item added while this TUI is running.
+    inbox_seen: i64,
     progress_cache: std::cell::RefCell<Option<(i64, Instant, Option<String>)>>,
     can_confirm: bool,
+    send_offset: u16,
+    send_next: Option<u16>,
     edit_request: Option<Item>,
     /// A viewer for a clicked link, to run in this terminal.
     run_request: Option<links::Command>,
@@ -560,8 +565,11 @@ impl Desk {
             last_poll: None,
             shown_draft: None,
             last_dispatch: None,
+            inbox_seen: 0,
             progress_cache: std::cell::RefCell::new(None),
             can_confirm: false,
+            send_offset: 0,
+            send_next: None,
             edit_request: None,
             run_request: None,
             press: None,
@@ -593,6 +601,7 @@ impl Desk {
         };
         desk.questions = desk.store.questions(questions::now()).unwrap_or_default();
         desk.reload()?;
+        desk.inbox_seen = desk.open.iter().map(|item| item.id).max().unwrap_or(0);
         Ok(desk)
     }
 
@@ -1648,6 +1657,13 @@ impl Desk {
                     self.mode = Mode::Desk;
                     self.status = "外部送信せず、タスクに残しました".into();
                 }
+                KeyCode::Char(' ') | KeyCode::PageDown => {
+                    // Only advance once per draw, even on key repeat.
+                    if let Some(next) = self.send_next.take() {
+                        self.send_offset = next;
+                    }
+                }
+                KeyCode::Home | KeyCode::Char('g') => self.reset_preview(),
                 KeyCode::Char('y') if self.can_confirm => {
                     let (id, revision, prompt) = (item.id, item.revision, prompt.clone());
                     self.launch(id, revision, prompt);
@@ -1843,6 +1859,9 @@ impl Desk {
                     let (who, text) = (who.clone(), draft.to_string());
                     match self.tell_agent(&who, &text) {
                         Ok(item) => {
+                            if who == agent_pane::Who::Intake {
+                                self.agents.who = Some(agent_pane::Who::Run(item.id));
+                            }
                             let (id, to) = (item.id, recipient(&item));
                             self.sent(Ok(item), id, &to);
                         }
@@ -1913,8 +1932,10 @@ impl Desk {
                         }
                     }
                 }
-                KeyCode::Char('s') if !self.demo && self.agent_config.is_some() => {
-                    if let Some(id) = self.picked().map(|x| x.id) {
+                KeyCode::Char('s') if !self.demo => {
+                    if self.agent_config.is_none() {
+                        self.status = self.queue_hint().into();
+                    } else if let Some(id) = self.picked().map(|x| x.id) {
                         self.confirm_send(id);
                     }
                 }
@@ -2113,12 +2134,24 @@ impl Desk {
                 .insert(id, Instant::now() + Duration::from_millis(900));
             self.status = "デモ: エージェントが応答を準備中".into();
         } else if self.agent_config.is_some() {
+            if !self.agents.on {
+                self.focus_held(id);
+            }
             self.confirm_send(id);
+        } else if self.direct_dispatch() {
+            self.status = format!("#{id} に未送信で保存しました。{}", self.queue_hint());
         } else {
-            // The orchestrator's watcher forwards it and marks it delivered.
-            self.status = format!(
-                "{to}へ送りました。印が ◌ 受け取り待ち → ⠋ 対応中 と変わり、返事が届くと行が緑になります"
-            );
+            self.status = format!("{to}宛てに保存しました。外部の窓口が受け取るまで未送信です");
+        }
+    }
+
+    fn queue_hint(&self) -> &'static str {
+        if self.demo {
+            "デモでは Enter で指示を書くと模擬応答が届きます"
+        } else if self.agent_config.is_some() {
+            "s で送信内容を確認できます"
+        } else {
+            "--agent-config PATH で開くと s で送信内容を確認できます"
         }
     }
 
@@ -2145,19 +2178,28 @@ impl Desk {
         }
     }
 
+    fn reset_preview(&mut self) {
+        self.can_confirm = false;
+        self.send_offset = 0;
+        self.send_next = None;
+    }
+
     fn confirm_send(&mut self, id: i64) {
         if self.outgoing.is_some() {
             self.status = "別のエージェント実行が進行中です。送信はしていません".into();
             return;
         }
         match self.store.show(id).and_then(|item| {
-            if !item.pending_message && (item.assignee != "agent" || item.instructions.is_empty()) {
+            if !dispatcher::reviewable(&item)
+                && !item.pending_message
+                && (item.assignee != "agent" || item.instructions.is_empty())
+            {
                 return Err(StoreError::Invalid("送る指示がありません"));
             }
             Ok((item, self.store.agent_prompt(id)?))
         }) {
             Ok((item, prompt)) => {
-                self.can_confirm = false;
+                self.reset_preview();
                 self.mode = Mode::SendConfirm(item, prompt);
             }
             Err(e) => self.status = e.to_string(),
@@ -2169,6 +2211,7 @@ impl Desk {
         else {
             return;
         };
+        let steering = matches!(&self.mode, Mode::SendConfirm(item, _) if item.agent_active);
         let config = match self
             .store
             .show(id)
@@ -2188,7 +2231,12 @@ impl Desk {
         let (review_tx, review_rx) = mpsc::sync_channel(1);
         self.review_rx = settings.as_ref().map(|_| review_rx);
         self.mode = Mode::Desk;
-        self.status = "エージェントを起動しています".into();
+        self.status = if steering {
+            "実行中の worker に追加指示を渡しています"
+        } else {
+            "エージェントを起動しています"
+        }
+        .into();
         std::thread::spawn(move || {
             let result = store::Sqlite::open(&path)
                 .map_err(|e| e.to_string())
@@ -2202,8 +2250,14 @@ impl Desk {
                     .map_err(|e| e.to_string())
                 });
             let status = match result {
+                Ok(Some(run)) if steering => {
+                    format!(
+                        "実行 #{} への追加指示を受け付けました。受領後に送信済みになります",
+                        run.id
+                    )
+                }
                 Ok(Some(run)) if run.background.is_some() && run.state == "running" => {
-                    format!("バックグラウンドで起動しました（実行 #{}）", run.id)
+                    format!("バックグラウンドの実行 #{} に依頼しました", run.id)
                 }
                 Ok(_) => "エージェントの返事が届きました".into(),
                 Err(e) => format!("エージェント実行: {e}"),
@@ -2238,6 +2292,9 @@ impl Desk {
 
     fn answer(&mut self, id: i64, answer: questions::Answer<'_>) {
         let question = self.questions.iter().find(|q| q.id == id).cloned();
+        let live_permission = question
+            .as_ref()
+            .is_some_and(|q| q.kind == questions::Kind::Permission && q.run_id.is_some());
         let approving = question.filter(|q| {
             matches!(q.kind, questions::Kind::Approval | questions::Kind::Send)
                 && answer == questions::Answer::Choice(1)
@@ -2293,6 +2350,9 @@ impl Desk {
                 } else {
                     "回答を記録しました。--agent-config で開くか question-deliver で送ります".into()
                 }
+            }
+            Ok(()) if live_permission => {
+                "実行中の worker が受け取る許可の判断を記録しました".into()
             }
             Ok(()) => "回答をローカルに記録しました（外部操作なし）".into(),
             Err(e) => e.to_string(),
@@ -2425,6 +2485,26 @@ impl Desk {
     /// The message goes only to that item, and is shown on the usual
     /// confirmation screen unless `dispatcher_auto` is set.
     fn check_dispatch(&mut self, now: Instant) {
+        if self.agent_config.as_ref().is_some_and(|c| c.inbox_review) {
+            if !self.demo
+                && self.outgoing.is_none()
+                && self.mode == Mode::Desk
+                && self.terminal.is_none()
+                && self.focused().is_none()
+                && let Some(id) = self
+                    .open
+                    .iter()
+                    .filter(|item| item.id > self.inbox_seen && dispatcher::reviewable(item))
+                    .map(|item| item.id)
+                    .min()
+            {
+                self.inbox_seen = id;
+                self.status =
+                    format!("Inbox #{id} の振り分けを依頼しますか。Esc でメモのまま残します");
+                self.confirm_send(id);
+            }
+            return;
+        }
         let Some(dispatcher) = self
             .agent_config
             .as_ref()
@@ -2476,7 +2556,7 @@ impl Desk {
                 "新しい inbox の {} 件を振り分け係 #{dispatcher} に知らせますか",
                 ids.len()
             );
-            self.can_confirm = false;
+            self.reset_preview();
             self.mode = Mode::SendConfirm(item, prompt);
         }
     }
@@ -2576,7 +2656,7 @@ impl Desk {
         let (Some(path), Some(config)) = (&self.profile_path, &self.agent_config) else {
             return;
         };
-        let waiting = (config.background()
+        let waiting = (config.polls_background()
             && self
                 .store
                 .background_runs()
@@ -2776,6 +2856,9 @@ impl Desk {
     fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.hits = Hits::default();
+        if self.screen_area != area {
+            self.reset_preview();
+        }
         self.screen_area = area;
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             f.render_widget(
@@ -2953,7 +3036,13 @@ impl Desk {
                     format!("#{}  r{}  担当: {}\n\n{}", x.id, x.revision, who, x.title);
                 let m = &x.planning;
                 let messages = self.store.conversation(x.id).unwrap_or_default();
-                if let Some(state) = handling_detail(x, &messages, unix_now(), self.spin) {
+                if let Some(state) = handling_detail(
+                    x,
+                    &messages,
+                    unix_now(),
+                    self.spin,
+                    self.direct_dispatch().then(|| self.queue_hint()),
+                ) {
                     summary.push_str(&format!("\n\n{state}"));
                 }
                 if let Some(turn) = &m.your_turn {
@@ -3013,7 +3102,7 @@ impl Desk {
                         let agent = self
                             .agent_config
                             .as_ref()
-                            .map_or(run.provider.as_str(), agent::Config::display_name);
+                            .map_or(run.provider.as_str(), |config| config.run_name(&run));
                         summary.push_str(&format!(
                             "\n\n担当のエージェント: {agent}{}",
                             run.session_name
@@ -3022,9 +3111,12 @@ impl Desk {
                                 .unwrap_or_default()
                         ));
                         summary.push_str(&format!(
-                            "\n実行 #{} · {} · {} ({})",
-                            run.id, run.provider, run.state, run.activity
+                            "\n実行 #{} · {} · {}",
+                            run.id, run.provider, run.state
                         ));
+                        if run.state == "running" {
+                            summary.push_str(&format!(" ({})", run.activity));
+                        }
                         if let Some(progress) = self.progress_for(&run) {
                             summary.push_str(&format!("\n{progress}"));
                         }
@@ -3284,14 +3376,18 @@ impl Desk {
         };
         let caption = if self.demo {
             " エージェントへ（デモ） ".to_owned()
-        } else if self.agent_config.is_some() {
-            " エージェントへ（ローカルキュー） ".to_owned()
+        } else if let Some(config) = &self.agent_config {
+            format!(
+                " エージェントへ（{}・送信前に確認） ",
+                config.display_name()
+            )
+        } else if self.direct_dispatch() {
+            " エージェントへ（ローカルに保存） ".to_owned()
         } else if let Mode::Tell(who, _) = &self.mode {
             format!(" エージェントへ（{}宛て） ", agent_desk::agent_name(who))
         } else if let (None, Some(to)) = (target, self.agent_reply_hint().1) {
             format!(" エージェントへ（{to}宛て） ")
         } else if let Some(item) = target {
-            // Without --agent-config the orchestrator forwards it at once.
             format!(" エージェントへ（{}宛て） ", recipient(item))
         } else {
             " エージェントへ ".to_owned()
@@ -3325,6 +3421,9 @@ impl Desk {
             _ if self.focused().is_some() => Line::from(
                 "y 承認・推奨  n×2 見送る  o 文で答える  Enter 選択肢  Space 読む  j/k rows  ? help",
             ),
+            _ if self.agents.on && self.agent_config.is_some() => {
+                Line::from("j/k 選択  N 新しい依頼  Enter 書く  s 送信確認  g 項目  Esc 戻る")
+            }
             _ if self.agents.on => Line::from(
                 "j/k エージェント  Enter 書く  g 項目を開く  Ctrl+D/U 読む  Esc 戻る  ? help",
             ),
@@ -3363,7 +3462,7 @@ impl Desk {
                 self.hits.popup = Some(popup(f, area, "端末で使うコマンド", text, 24));
             }
             Mode::Help => {
-                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\n0: agents  j/k: pick  Enter: write  g: its item  Esc: back\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: simulate (demo only)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  X: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\nT: terminal  $: code from Details on its command line\n   (in it, Ctrl+Q: close)\n?: help   q: close this panel or quit".into(), 19));
+                self.hits.popup = Some(popup(f, area, "Keys", "1-6 or h/l/Tab: box  j/k: row\n0: agents  N: new (/work NAME task)  Enter: write  g: item\nc: add  f: move  x: done  r: reload\na: assign  i: instructions  s: preview send (demo: simulate)\ne: body  /: filter  Ctrl+D/U PgDn/PgUp: scroll details\np: steps  t: settings  !: questions  Enter: reply\nquestion rows in 2: y approve/recommended  n n: decline  o: write  Enter: choices\nR: resend failed answers  m: clear your turn  X: done items\nE: external editor  o: artifacts  w: check demo watch\nM: mouse on/off (off: drag selects text)\nclick a link in Details: open it  click code: copy it\ndrag in Details: copy the text dragged over\nT: terminal  $: code from Details on its command line\n   (in it, Ctrl+Q: close)\n?: help   q: close this panel or quit".into(), 19));
             }
             Mode::Add(draft) => {
                 let (rect, field) = editor_popup(
@@ -3606,9 +3705,6 @@ n / Esc: 拒否　c: 実行を中断"
                         return;
                     }
                 };
-                let destination = resolved
-                    .as_ref()
-                    .map_or_else(String::new, agent::Config::destination);
                 let scope = if self
                     .review_settings
                     .as_ref()
@@ -3627,29 +3723,68 @@ n / Esc: 拒否　c: 実行を中断"
                 let review = self.review_settings.as_ref().map_or_else(String::new, |s| {
                     format!("\n{}（対話確認つき）", s.provider.label())
                 });
-                let preview = format!(
-                    "送信先: {destination}\n{scope}{review}\n{}{}\n\n{prompt}",
-                    agent::TRUST_WARNING,
-                    if history.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{history}")
-                    }
-                );
-                let w = area.width.min(64).saturating_sub(2);
-                let height = area.height.saturating_sub(4).min(28);
-                let paragraph = Paragraph::new(preview.as_str()).wrap(Wrap { trim: false });
-                self.can_confirm = paragraph.line_count(w) + 4 <= usize::from(height);
-                let message = if self.can_confirm {
-                    format!("{preview}\n\ny: この内容で送信　Esc: 未送信のまま戻る")
-                } else {
+                let preview = if item.agent_active {
+                    let workspace = resolved
+                        .as_ref()
+                        .map_or_else(String::new, |c| c.workspace().display().to_string());
+                    let Some(run) = self.store.latest_run(item.id).ok().flatten().filter(|r| {
+                        r.state == "running"
+                            && r.background
+                                .as_deref()
+                                .is_some_and(|h| h.starts_with("worker-"))
+                    }) else {
+                        self.can_confirm = false;
+                        self.hits.popup = Some(popup(
+                            f,
+                            area,
+                            "外部送信の確認",
+                            "送信先の実行を確認できません。追加指示は未送信です。\nEsc: 戻る"
+                                .into(),
+                            8,
+                        ));
+                        return;
+                    };
+                    let target = format!("{} 実行 #{}（項目 #{}）", run.provider, run.id, item.id);
                     format!(
-                        "送信先: {destination}\n\n全文をこの画面に表示できないため送信しません。\nagent-preview で全文を確認し、agent-run を使ってください。\nEsc: 戻る"
+                        "実行中の worker に追加指示を送信\n送信先: {target}\nworktree: {workspace}\n\n{prompt}"
+                    )
+                } else {
+                    let destination = resolved
+                        .as_ref()
+                        .map_or_else(String::new, agent::Config::destination);
+                    format!(
+                        "送信先: {destination}\n{scope}{review}\n{}{}\n\n{prompt}",
+                        resolved
+                            .as_ref()
+                            .map_or(agent::TRUST_WARNING, agent::Config::warning),
+                        if history.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{history}")
+                        }
                     )
                 };
-                {
-                    self.hits.popup = Some(popup(f, area, "外部送信の確認", message, height));
+                let rect = popup_rect_sized(area, LARGE_POPUP.0, area.height.saturating_sub(2));
+                clear_popup(f, rect);
+                let block = Block::bordered().title("外部送信の確認");
+                let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
+                    .areas(block.inner(rect));
+                f.render_widget(block, rect);
+                let paragraph = Paragraph::new(preview).wrap(Wrap { trim: false });
+                let end = usize::from(self.send_offset) + usize::from(body.height);
+                self.can_confirm = paragraph.line_count(body.width) <= end;
+                self.send_next = None;
+                let hint = if self.can_confirm {
+                    "y: この内容で送信　g: 先頭　Esc: 戻る"
+                } else if let Ok(next) = u16::try_from(end) {
+                    self.send_next = Some(next);
+                    "Space: 続き　g: 先頭　最後まで確認後に送信　Esc: 戻る"
+                } else {
+                    "長すぎるため agent-preview / agent-run を利用　Esc: 戻る"
                 };
+                f.render_widget(paragraph.scroll((self.send_offset, 0)), body);
+                f.render_widget(Paragraph::new(hint), footer);
+                self.hits.popup = Some(rect);
             }
             Mode::QuestionText(_, _, _, draft) => {
                 let (rect, field) = editor_popup(
@@ -3674,16 +3809,18 @@ n / Esc: 拒否　c: 実行を中断"
 /// An agent of the Agents pane as text, to hand to the next lazygtd.
 fn who_text(who: &agent_pane::Who) -> String {
     match who {
+        agent_pane::Who::Intake => "intake".into(),
         agent_pane::Who::Orchestrator => "orchestrator".into(),
-        agent_pane::Who::Run => "run".into(),
+        agent_pane::Who::Run(id) => format!("run:{id}"),
         agent_pane::Who::Worker(name) => format!("worker:{name}"),
     }
 }
 
 fn who_from_text(text: &str) -> Option<agent_pane::Who> {
     match text {
+        "intake" => Some(agent_pane::Who::Intake),
         "orchestrator" => Some(agent_pane::Who::Orchestrator),
-        "run" => Some(agent_pane::Who::Run),
+        _ if text.starts_with("run:") => text[4..].parse().ok().map(agent_pane::Who::Run),
         _ => text
             .strip_prefix("worker:")
             .map(|name| agent_pane::Who::Worker(name.to_owned())),
@@ -3791,9 +3928,10 @@ fn agent_row(
         Phase::Idle => "· ",
     };
     let who = match &row.who {
+        Who::Intake => run_name,
         Who::Orchestrator => "窓口",
         Who::Worker(name) => name.as_str(),
-        Who::Run => run_name,
+        Who::Run(_) => run_name,
     };
     let since = |m: Option<&talk::Message>| m.and_then(|m| ago(&m.written_at, now?));
     let delivered = messages
@@ -3805,6 +3943,7 @@ fn agent_row(
         Some(format!("{step}（{}/{}）", s.done, s.total))
     });
     let doing = step.unwrap_or_else(|| match row.phase {
+        Phase::Queued if matches!(row.who, Who::Run(_)) => "未送信".into(),
         Phase::Queued if row.who == Who::Orchestrator => "受け取り待ち".into(),
         Phase::Queued => "窓口の届け待ち".into(),
         Phase::Replied => "返事が届いています".into(),
@@ -3813,6 +3952,7 @@ fn agent_row(
             (None, Some(ago)) if item.is_some_and(|i| i.agent_turn) => format!("届けて{ago}"),
             _ => "作業中".into(),
         },
+        Phase::Idle if row.who == Who::Intake => "新しい依頼（Enter）".into(),
         Phase::Idle if row.item.is_some() => "返事を待っています".into(),
         Phase::Idle => "待機中".into(),
     });
@@ -3852,6 +3992,7 @@ fn handling_detail(
     messages: &[talk::Message],
     now: Option<i64>,
     spin: usize,
+    queue_hint: Option<&str>,
 ) -> Option<String> {
     // Deliveries keep no time the TUI reads, so count from the writing.
     let sent = |m: Option<&talk::Message>| {
@@ -3862,6 +4003,9 @@ fn handling_detail(
     let spinner = SPINNER[spin % SPINNER.len()];
     Some(match handling(item)? {
         Handling::Queued => {
+            if let Some(hint) = queue_hint {
+                return Some(format!("## ◌ 未送信\n{hint}"));
+            }
             let first = messages
                 .iter()
                 .find(|m| m.role == "user" && m.run_id.is_none() && m.delivered_to.is_none());
@@ -3872,7 +4016,7 @@ fn handling_detail(
                 ("窓口がまだ届けていません", "届くと")
             };
             format!(
-                "## ◌ 受け取り待ち\n宛先: {}{}\n{waits}。ふつう数秒〜数十秒で拾われ、{then}「{spinner} 対応中」に変わります。",
+                "## ◌ 受け取り待ち\n宛先: {}{}\n{waits}。{then}「{spinner} 対応中」に変わります。",
                 who.trim_end(),
                 sent(first)
             )
@@ -4420,7 +4564,7 @@ fn question_lines(
         lines.push(Line::raw(""));
     }
     lines.extend(if q.kind == questions::Kind::Permission {
-        render::markdown(&q.body, width)
+        render::verbatim(&q.body, plain)
     } else {
         render::markdown_links(&q.body, width, links)
     });
@@ -5591,12 +5735,9 @@ mod tests {
         };
         assert_eq!(item.id, dispatcher.id);
         assert!(prompt.contains(&format!("#{} Synthetic new item", inbox.id)));
-        // The usual confirmation screen; this long fixture path keeps the
-        // full text from fitting, so it also refuses to send from here.
-        let screen = view(&mut desk, 160, 80).concat().replace(' ', "");
+        let screen = view(&mut desk, 66, 27).concat().replace(' ', "");
         assert!(screen.contains("外部送信の確認"), "{screen}");
         assert!(screen.contains("claude(trusted)"), "{screen}");
-        assert!(!desk.can_confirm);
         assert!(desk.store.conversation(inbox.id).unwrap().is_empty());
         // Leaving the screen keeps the message unsent and does not ask again.
         desk.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -5680,7 +5821,7 @@ mod tests {
         assert_eq!(handling(&item), Some(Handling::Queued));
         let messages = store.conversation(item.id).unwrap();
         let now = unix_time(&messages[0].written_at).map(|t| t + 7);
-        let text = handling_detail(&item, &messages, now, 0).unwrap();
+        let text = handling_detail(&item, &messages, now, 0, None).unwrap();
         assert!(text.starts_with("## ◌ 受け取り待ち"), "{text}");
         assert!(text.contains("\n宛先: 窓口（7秒前に送信）\n"), "{text}");
         assert!(text.contains("窓口がまだ受け取っていません"), "{text}");
@@ -5691,7 +5832,7 @@ mod tests {
         let item = store.show(item.id).unwrap();
         assert_eq!(handling(&item), Some(Handling::Working));
         let messages = store.conversation(item.id).unwrap();
-        let text = handling_detail(&item, &messages, None, 3).unwrap();
+        let text = handling_detail(&item, &messages, None, 3, None).unwrap();
         assert!(text.starts_with("## ⠸ 対応中\n受け取り: 窓口\n"), "{text}");
         assert_eq!(Handling::Working.mark(3), "⠸ ");
 
@@ -5782,6 +5923,7 @@ mod tests {
             .send_message(item.id, item.revision, "Please look", "user")
             .unwrap();
         let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_watch = Some(agent_pane::Watch::for_test());
         let one_line = |desk: &mut Desk| {
             let screen = view_text(desk, 140, 42);
             let row = screen
@@ -5820,6 +5962,7 @@ mod tests {
                 .unwrap();
         }
         let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_watch = Some(agent_pane::Watch::for_test());
         let pane_rows = |desk: &mut Desk| {
             let screen = view_text(desk, 140, 42);
             let pane = desk.hits.agents;
@@ -5928,7 +6071,7 @@ mod tests {
         assert_eq!(next.agents.who, who);
         for who in [
             agent_pane::Who::Orchestrator,
-            agent_pane::Who::Run,
+            agent_pane::Who::Run(7),
             agent_pane::Who::Worker("impl-x".into()),
         ] {
             assert_eq!(who_from_text(&who_text(&who)), Some(who));
@@ -6200,6 +6343,7 @@ mod tests {
             )
             .unwrap();
         let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_watch = Some(agent_pane::Watch::for_test());
         desk.select(NEXT);
         desk.selected_row = desk.entries[NEXT]
             .iter()
@@ -6213,7 +6357,7 @@ mod tests {
         desk.paste("B にする");
         desk.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(
-            desk.status.starts_with("worker impl-x へ送りました"),
+            desk.status.starts_with("worker impl-x 宛てに保存しました"),
             "{}",
             desk.status
         );
@@ -6231,7 +6375,7 @@ mod tests {
         assert!(screen.contains("◌受け取り待ち│"), "{screen}");
         let latest = desk.store.show(item.id).unwrap();
         let messages = desk.store.conversation(item.id).unwrap();
-        let text = handling_detail(&latest, &messages, None, 0).unwrap();
+        let text = handling_detail(&latest, &messages, None, 0, None).unwrap();
         assert!(text.contains("\n宛先: worker impl-x\n"), "{text}");
         assert!(screen.contains("窓口がまだ届けていません"), "{screen}");
 
@@ -7622,6 +7766,7 @@ mod tests {
                 running: true,
                 ..Default::default()
             }]),
+            false,
         );
         assert!(rows.iter().any(|r| r.item == Some(bound.id)));
 
@@ -7647,6 +7792,7 @@ mod tests {
             )
             .unwrap();
         let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.agent_watch = Some(agent_pane::Watch::for_test());
         let pane = |desk: &mut Desk| -> String {
             let height = view(desk, 160, 60).len();
             let rect = desk.hits.agents;

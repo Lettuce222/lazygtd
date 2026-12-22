@@ -133,6 +133,13 @@ pub trait Store {
     /// outside a lazygtd run, so they stop showing as unsent.
     fn deliver(&mut self, id: i64, through: i64, to: &str) -> Result<usize>;
     fn agent_prompt(&self, id: i64) -> Result<String>;
+    fn steer(
+        &mut self,
+        id: i64,
+        rev: i64,
+        workspace: &std::path::Path,
+        expected: &str,
+    ) -> Result<()>;
     fn run_input(&self, run: i64) -> Result<String>;
     fn calendar_action(&mut self, id: i64, rev: i64, actor: &str) -> Result<Item>;
     fn watch_resolve(&mut self, id: i64, rev: i64, closed: &[&str], actor: &str) -> Result<Item>;
@@ -348,6 +355,15 @@ CREATE TABLE event (
 ) STRICT;
 INSERT INTO event SELECT * FROM event_v6;
 DROP TABLE event_v6;
+";
+// Replace just the constrained column. Keep the parent table, its run IDs,
+// indexes and all foreign keys from messages, sessions and questions intact.
+const V15: &str = "
+ALTER TABLE agent_run ADD COLUMN new_provider TEXT NOT NULL DEFAULT 'demo'
+    CHECK(new_provider IN ('codex','claude','demo','command'));
+UPDATE agent_run SET new_provider=provider;
+ALTER TABLE agent_run DROP COLUMN provider;
+ALTER TABLE agent_run RENAME COLUMN new_provider TO provider;
 ";
 const APP_ID: i64 = 0x4C475444;
 const SCHEMA: &str = "
@@ -604,6 +620,32 @@ impl Sqlite {
         )
     }
 
+    /// The confirmation covers a fixed prefix only. Later drafts stay unsent.
+    pub fn worker_input(&self, id: i64, run: i64) -> Result<Option<(i64, String)>> {
+        require_running(&self.0, id, run)?;
+        let through:Option<i64>=self.0.query_row("SELECT json_extract(details,'$.worker_send.through') FROM item WHERE id=? AND json_extract(details,'$.worker_send.run')=?",params![id,run],|r|r.get(0)).optional()?;
+        through
+            .map(|end| Ok((end, steering_text(&self.0, id, end)?)))
+            .transpose()
+    }
+
+    pub fn worker_ack(&mut self, id: i64, run: i64, end: i64) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_running(&tx, id, run)?;
+        if tx.execute("UPDATE item SET details=json_remove(details,'$.worker_send') WHERE id=? AND json_extract(details,'$.worker_send.run')=? AND json_extract(details,'$.worker_send.through')=?",params![id,run,end])?!=1 {
+            return Err(StoreError::Invalid("worker message is no longer pending"));
+        }
+        tx.execute("UPDATE task_message SET run_id=? WHERE item_id=? AND id<=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL",params![run,id,end])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn worker_permission(&self, id: i64) -> Result<bool> {
+        Ok(self.0.query_row("SELECT EXISTS(SELECT 1 FROM local_question WHERE id=? AND kind='permission' AND run_id IS NOT NULL)",[id],|r|r.get(0))?)
+    }
+
     /// The kind of an open question.
     pub fn question_kind(&self, id: i64) -> questions::Result<Option<questions::Kind>> {
         questions::kind_of(&self.0, id)
@@ -649,7 +691,7 @@ impl Sqlite {
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "application_id", APP_ID)?;
             }
-            (APP_ID, 1..=14) => {}
+            (APP_ID, 1..=15) => {}
             _ => {
                 return Err(StoreError::Invalid(
                     "database is not a supported lazygtd schema",
@@ -697,6 +739,10 @@ impl Sqlite {
         if ver < 14 {
             tx.execute_batch(questions::V14)?;
             tx.pragma_update(None, "user_version", 14)?;
+        }
+        if ver < 15 {
+            tx.execute_batch(V15)?;
+            tx.pragma_update(None, "user_version", 15)?;
         }
         tx.commit()?;
         if file {
@@ -972,7 +1018,24 @@ pub(crate) fn require_running(c: &Connection, id: i64, run: i64) -> Result<()> {
     Ok(())
 }
 
+fn live_worker(c: &Connection, id: i64) -> Result<Option<(i64, String)>> {
+    Ok(c.query_row(
+        "SELECT a.id,s.workspace FROM agent_run a JOIN agent_background b ON b.run_id=a.id
+        JOIN agent_session_run s ON s.run_id=a.id WHERE a.item_id=? AND a.state='running'
+        AND a.provider='codex' AND b.handle LIKE 'worker-%'",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
+}
+
 fn current(tx: &Connection, id: i64, rev: i64) -> Result<Item> {
+    let item = open_revision(tx, id, rev)?;
+    require_idle(tx, id)?;
+    Ok(item)
+}
+
+fn open_revision(tx: &Connection, id: i64, rev: i64) -> Result<Item> {
     let item = show(tx, id)?;
     if item.revision != rev {
         return Err(StoreError::Stale {
@@ -982,7 +1045,6 @@ fn current(tx: &Connection, id: i64, rev: i64) -> Result<Item> {
         });
     }
     open_item(&item)?;
-    require_idle(tx, id)?;
     Ok(item)
 }
 
@@ -1002,7 +1064,11 @@ fn start_run(
     scope: Option<crate::sessions::Request<'_>>,
 ) -> Result<i64> {
     let item = current(tx, id, rev)?;
-    if !item.pending_message && (item.assignee != "agent" || item.instructions.is_empty()) {
+    let review = crate::dispatcher::reviewable(&item);
+    if !review
+        && !item.pending_message
+        && (item.assignee != "agent" || item.instructions.is_empty())
+    {
         return Err(StoreError::Invalid(
             "assign to agent and save instructions first",
         ));
@@ -1014,6 +1080,9 @@ fn start_run(
     if let Some(scope) = scope {
         crate::sessions::reserve(tx, run, id, provider, scope)?;
     }
+    if review {
+        talk::user(tx, id, crate::dispatcher::INBOX_REVIEW)?;
+    }
     talk::claim(tx, id, run)?;
     tx.execute(
         "UPDATE item SET details=json_remove(details,'$.agent_review') WHERE id=?",
@@ -1022,8 +1091,23 @@ fn start_run(
     Ok(run)
 }
 
+fn steering_text(c: &Connection, id: i64, through: i64) -> Result<String> {
+    let mut q=c.prepare("SELECT body FROM task_message WHERE item_id=? AND id<=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL ORDER BY id")?;
+    let parts = q
+        .query_map(params![id, through], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if parts.is_empty() {
+        return Err(StoreError::Invalid("no pending worker message"));
+    }
+    Ok(parts.join("\n\n"))
+}
+
 fn agent_prompt(c: &Connection, item: &Item) -> Result<String> {
-    if !item.pending_message {
+    if item.agent_active && live_worker(c, item.id)?.is_some() {
+        return steering_text(c, item.id, i64::MAX);
+    }
+    let review = crate::dispatcher::reviewable(item);
+    if !item.pending_message && !review {
         return Ok(format!("Task: {}\n\n{}", item.title, item.instructions));
     }
     let mut q=c.prepare("SELECT body FROM task_message WHERE item_id=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL ORDER BY id")?;
@@ -1049,6 +1133,10 @@ fn agent_prompt(c: &Connection, item: &Item) -> Result<String> {
         context.reverse();
         prompt.push_str("\n\nEarlier conversation (context only):\n");
         prompt.push_str(&context.join("\n"));
+    }
+    if review {
+        prompt.push_str("\n\nNew instruction:\n");
+        prompt.push_str(crate::dispatcher::INBOX_REVIEW);
     }
     for body in q.query_map([item.id], |r| r.get::<_, String>(0))? {
         prompt.push_str("\n\nNew instruction:\n");
@@ -1253,7 +1341,10 @@ impl Store for Sqlite {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        current(&tx, id, rev)?;
+        let item = open_revision(&tx, id, rev)?;
+        if item.agent_active && live_worker(&tx, id)?.is_none() {
+            require_idle(&tx, id)?;
+        }
         let size:i64=tx.query_row("SELECT coalesce(sum(length(CAST(body AS BLOB))),0) FROM task_message WHERE item_id=? AND role='user' AND run_id IS NULL AND delivered_to IS NULL",[id],|r|r.get(0))?;
         if size + text.len() as i64 > 20_000 {
             return Err(StoreError::Invalid(
@@ -1316,9 +1407,40 @@ impl Store for Sqlite {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         show(&tx, id)?;
+        if live_worker(&tx, id)?.is_some() {
+            return Err(StoreError::Invalid(
+                "only the active worker can acknowledge its messages",
+            ));
+        }
         let marked = talk::deliver(&tx, id, through, to)?;
         tx.commit()?;
         Ok(marked)
+    }
+    fn steer(
+        &mut self,
+        id: i64,
+        rev: i64,
+        workspace: &std::path::Path,
+        expected: &str,
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        open_revision(&tx, id, rev)?;
+        let (run, dir) =
+            live_worker(&tx, id)?.ok_or(StoreError::Invalid("worker is no longer active"))?;
+        if workspace != std::path::Path::new(&dir) || steering_text(&tx, id, i64::MAX)? != expected
+        {
+            return Err(StoreError::Invalid(
+                "worker workspace or message changed; preview again",
+            ));
+        }
+        if tx.execute("UPDATE item SET details=json_set(details,'$.worker_send',json_object('run',?1,'through',(SELECT max(id) FROM task_message WHERE item_id=?2)))
+            WHERE id=?2 AND json_type(details,'$.worker_send') IS NULL",params![run,id])?!=1 {
+            return Err(StoreError::Invalid("a worker message is still in flight"));
+        }
+        tx.commit()?;
+        Ok(())
     }
     fn agent_prompt(&self, id: i64) -> Result<String> {
         agent_prompt(&self.0, &show(&self.0, id)?)
@@ -1731,9 +1853,10 @@ impl Store for Sqlite {
         tx.execute("UPDATE agent_run SET state=?,result=?,finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", params![state,result,run])?;
         tx.execute(
             "UPDATE item SET assignee='me',box_id=CASE WHEN box_id='projects' THEN 'projects' ELSE 'review' END,revision=revision+1,
-                    details=json_remove(json_set(details,'$.agent_review',json('true')),'$.agent_turn') WHERE id=?",
+                    details=json_remove(json_set(details,'$.agent_review',json('true')),'$.agent_turn','$.worker_send') WHERE id=?",
             [id],
         )?;
+        tx.execute("UPDATE local_question SET hidden=1 WHERE run_id=? AND kind='permission' AND answered_at IS NULL",[run])?;
         let item = show(&tx, id)?;
         task_change(&tx, &item, "handback")?;
         planning::on_item_changed(&tx, id)?;
@@ -1753,6 +1876,80 @@ impl Store for Sqlite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v14_migration_keeps_live_runs_and_their_messages_and_sessions() {
+        let c = Connection::open_in_memory().unwrap();
+        for sql in [
+            SCHEMA,
+            V2,
+            V3,
+            talk::SCHEMA,
+            planning::SCHEMA,
+            questions::SCHEMA,
+            crate::sessions::SCHEMA,
+            V7,
+            crate::background::SCHEMA,
+            questions::V9,
+            questions::V10,
+            crate::dispatcher::SCHEMA,
+            crate::background::V12,
+            talk::V13,
+            questions::V14,
+        ] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "application_id", APP_ID).unwrap();
+        c.pragma_update(None, "user_version", 14).unwrap();
+        let mut old = Sqlite(c);
+        let item = old.add_with_body("fixture", "", "user").unwrap();
+        let item = old
+            .send_message(item.id, item.revision, "first", "user")
+            .unwrap();
+        let scope = crate::sessions::Request {
+            workspace: "/fixture",
+            expected: None,
+        };
+        let run = old
+            .start_run_scoped(item.id, item.revision, "codex", Some(scope))
+            .unwrap();
+        let mut migrated = Sqlite::init(old.0, false).unwrap();
+        let active = migrated.latest_run(item.id).unwrap().unwrap();
+        assert_eq!(active.id, run);
+        assert_eq!(active.provider, "codex");
+        assert_eq!(migrated.conversation(item.id).unwrap()[0].run_id, Some(run));
+        let uuid = "01892af6-8270-7ced-86c1-929b50dadcb5";
+        migrated
+            .finish_run_scoped(run, "review", "reply", Some(uuid))
+            .unwrap();
+        assert_eq!(
+            migrated
+                .item_session(item.id, "codex", "/fixture")
+                .unwrap()
+                .as_deref(),
+            Some(uuid)
+        );
+        let item = migrated.show(item.id).unwrap();
+        let item = migrated
+            .send_message(item.id, item.revision, "next", "user")
+            .unwrap();
+        assert!(
+            migrated
+                .start_run(item.id, item.revision, "unknown")
+                .is_err()
+        );
+        migrated
+            .start_run(item.id, item.revision, "command")
+            .unwrap();
+        assert!(
+            !migrated
+                .0
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
 
     #[test]
     fn v5_migration_preserves_tasks_and_agent_runs() {
@@ -1789,7 +1986,7 @@ mod tests {
             .0
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let listed = migrated.questions(11).unwrap();
         let kept = listed.iter().find(|q| q.id == id).unwrap();
         assert_eq!(kept.command.as_deref(), Some("synthetic"));

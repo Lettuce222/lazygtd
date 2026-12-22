@@ -618,6 +618,111 @@ fn list_filters_and_show_with_steps_and_conversation() {
 
 #[cfg(unix)]
 #[test]
+fn standalone_command_uses_literal_args_and_the_confirmed_prompt() {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("work space");
+    fs::create_dir(&workspace).unwrap();
+    let exe = root.join("local agent");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+cat > input
+test "$#" = 2
+test "$1" = '--stdin'
+test "$2" = '$(touch unexpected) *'
+test "$LAZYGTD_ITEM" = 1
+test "$LAZYGTD_RUN" = 1
+test -f "$LAZYGTD_DB"
+printf 'first line\n返事'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = json!({"provider":"command", "mode":"trusted", "workspace":workspace,
+        "executable":exe, "args":["--stdin","$(touch unexpected) *"]});
+    let write = |value: &Value| fs::write(root.join("agent.json"), value.to_string()).unwrap();
+    let call = |args: &[&str]| t.run(&db(args));
+    json(call(&["add", "Offline task", "Task notes"]));
+    json(call(&["message", "1", "1", "Please check"]));
+    let preview = || call(&["agent-preview", "1", "agent.json"]);
+    for (field, value, error) in [
+        ("mode", json!("readonly"), "requires mode: trusted"),
+        (
+            "provider",
+            json!("codex"),
+            "args requires provider: command",
+        ),
+        (
+            "provider",
+            json!("claude"),
+            "args requires provider: command",
+        ),
+        ("session_mode", json!("persist"), "only ephemeral"),
+        ("background", json!(true), "background requires"),
+        ("args", json!(["bad\narg"]), "display control"),
+    ] {
+        let mut invalid = config.clone();
+        invalid[field] = value;
+        write(&invalid);
+        fails(preview(), error);
+    }
+    write(&config);
+    let shown = json(preview());
+    assert_eq!(shown["args"], config["args"]);
+    assert!(
+        shown["trusted_warning"]
+            .as_str()
+            .unwrap()
+            .contains("コマンド")
+    );
+    assert!(
+        !call(&["agent-run", "1", "2", "agent.json"])
+            .status
+            .success()
+    );
+    assert!(!workspace.join("input").exists());
+    let run = json(call(&["agent-run", "1", "2", "agent.json", "--send"]));
+    assert_eq!(run["provider"], "command");
+    assert_eq!(run["state"], "review");
+    assert_eq!(
+        fs::read_to_string(workspace.join("input")).unwrap(),
+        shown["prompt"]
+    );
+    assert!(!workspace.join("unexpected").exists());
+    let item = json(call(&["show", "1", "--with", "conversation"]));
+    assert_eq!(item["pending_message"], false);
+    assert_eq!(item["unread_reply"], true);
+    assert_eq!(item["conversation"][1]["body"], "first line\n返事");
+    assert_eq!(item["conversation"][1]["run_id"], run["id"]);
+
+    for (script, error) in [
+        ("echo hidden; exit 1", "successful report"),
+        ("echo", "no report"),
+        ("printf '\\377'", "utf-8"),
+    ] {
+        fs::write(&exe, format!("#!/bin/sh\ncat >/dev/null\n{script}\n")).unwrap();
+        let rev = json(call(&["show", "1"]))["revision"].to_string();
+        let queued = json(call(&["message", "1", &rev, "retry"]));
+        fails(
+            call(&[
+                "agent-run",
+                "1",
+                &queued["revision"].to_string(),
+                "agent.json",
+                "--send",
+            ]),
+            error,
+        );
+        assert_eq!(json(call(&["agent-status", "1"]))["state"], "failed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn trusted_launch_uses_normal_settings_rules_file_and_is_announced() {
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -943,9 +1048,10 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
         readonly,
         "background requires provider: claude and mode: trusted",
     );
-    let mut codex = base.clone();
-    codex["provider"] = json!("codex");
-    rejected(codex, "background requires provider: claude");
+    let mut other = base.clone();
+    other["provider"] = json!("command");
+    other["session_mode"] = json!("ephemeral");
+    rejected(other, "background requires");
     let mut ephemeral = base.clone();
     ephemeral["session_mode"] = json!("ephemeral");
     rejected(ephemeral, "set session_mode: persist");
@@ -956,6 +1062,134 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
     let mut too_many = base.clone();
     too_many["max_parallel"] = json!(99);
     rejected(too_many, "max_parallel must be 1 to");
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_worker_outlives_agent_run_and_finishes_without_polling_a_provider() {
+    use serde_json::json;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("chosen workspace");
+    fs::create_dir(&workspace).unwrap();
+    let exe = root.join("codex");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+  *" agents "*|*" rm "*) touch wrong-command; exit 1 ;;
+  *" exec --json "*) ;;
+  *) exit 2 ;;
+esac
+printf '%s\n' "$@" > args
+cat > prompt
+test -f "$LAZYGTD_DB"
+test "$LAZYGTD_ITEM" = 1
+echo '{"type":"thread.started","thread_id":"01892af6-8270-7ced-86c1-929b50dadcb5"}'
+echo '{"type":"turn.started"}'
+i=0
+while [ ! -e release ]; do
+    i=$((i+1))
+    if [ "$i" -gt 300 ]; then exit 3; fi
+    sleep 0.05
+done
+if [ -f fail ]; then exit 4; fi
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"background reply"}}'
+echo '{"type":"turn.completed"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = json!({"provider":"codex","executable":exe,"workspace":root.join("default"),
+        "workspaces":[{"name":"picked","path":workspace}],"session_mode":"persist",
+        "background":true, "max_parallel":1});
+    fs::create_dir(root.join("default")).unwrap();
+    let write = |v: &Value| fs::write(root.join("agent.json"), v.to_string()).unwrap();
+    write(&config);
+    let call = |args: &[&str]| t.run(&db(args));
+    json(call(&["add", "first"]));
+    json(call(&["meta", "1", "1", "workspace", "picked"]));
+    json(call(&["message", "1", "2", "synthetic-private"]));
+    json(call(&["add", "second"]));
+    json(call(&["message", "2", "1", "queued"]));
+    let preview = json(call(&["agent-preview", "1", "agent.json"]));
+    assert_eq!(preview["mode"], "read-only");
+    let started = json(call(&["agent-run", "1", "3", "agent.json", "--send"]));
+    assert_eq!(started["state"], "running");
+    assert!(
+        started["background"]
+            .as_str()
+            .unwrap()
+            .starts_with("codex-")
+    );
+    let wait = |field: &str, value: &str| {
+        let begin = Instant::now();
+        loop {
+            let status = json(call(&["agent-status", "1"]));
+            if status[field] == value {
+                return status;
+            }
+            assert!(begin.elapsed() < Duration::from_secs(8), "{status}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    wait("activity", "working");
+    assert_eq!(
+        fs::read_to_string(workspace.join("prompt")).unwrap(),
+        preview["prompt"]
+    );
+    let args = fs::read_to_string(workspace.join("args")).unwrap();
+    assert!(args.contains("read-only") && !args.contains("synthetic-private"));
+    fails(
+        call(&["agent-run", "2", "2", "agent.json", "--send"]),
+        "max_parallel",
+    );
+    assert_eq!(json(call(&["show", "2"]))["pending_message"], true);
+    // Even a Claude poll on the same DB must leave this run alone.
+    let mut claude = config.clone();
+    claude["provider"] = json!("claude");
+    claude["mode"] = json!("trusted");
+    write(&claude);
+    assert_eq!(
+        json(call(&["agent-status", "1", "agent.json"]))["state"],
+        "running"
+    );
+    fs::write(workspace.join("release"), "").unwrap();
+    let done = wait("state", "review");
+    assert_eq!(done["result"], "background reply");
+    assert_eq!(done["session_id"], "01892af6-8270-7ced-86c1-929b50dadcb5");
+    fails(
+        call(&["agent-cleanup", "1", "1", "agent.json"]),
+        "no background run",
+    );
+    assert!(!workspace.join("wrong-command").exists());
+    config["mode"] = json!("trusted");
+    config["permission_mode"] = json!("workspace-write");
+    config["resume_session"] = done["session_id"].clone();
+    write(&config);
+    let rev = json(call(&["show", "1"]))["revision"].to_string();
+    let message = json(call(&["message", "1", &rev, "follow-up"]));
+    fs::write(workspace.join("fail"), "").unwrap();
+    json(call(&[
+        "agent-run",
+        "1",
+        &message["revision"].to_string(),
+        "agent.json",
+        "--send",
+    ]));
+    wait("state", "failed");
+    let args = fs::read_to_string(workspace.join("args")).unwrap();
+    assert!(
+        args.contains("workspace-write")
+            && args.contains("resume\n01892af6-8270-7ced-86c1-929b50dadcb5")
+    );
+    assert_eq!(json(call(&["show", "1"]))["agent_active"], false);
 }
 
 #[cfg(unix)]
@@ -1899,4 +2133,268 @@ fn messages_pass_the_turn_and_are_marked_delivered_outside_a_run() {
     ])));
     assert_eq!(replied["agent_turn"], false);
     assert_eq!(replied["pending_message"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn implementation_worker_isolates_git_routes_permissions_and_steers_only_confirmed_messages() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let temp = Temp::new();
+    let root = temp.0.canonicalize().unwrap();
+    let repo = root.join("sample repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .env_clear()
+            .env("HOME", &root)
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("file"), "base").unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-qm", "fixture"]);
+    fs::write(repo.join("file"), "private changes").unwrap();
+    let exe = root.join("fake-codex");
+    fs::write(&exe,r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+def send(**v):
+    print(json.dumps(v),flush=True)
+def receive():
+    return json.loads(input())
+assert sys.argv[1]=="app-server"
+assert receive()["method"]=="initialize"
+send(id=1,result={})
+assert receive()["method"]=="initialized"
+msg=receive()
+p=msg["params"]
+thread="01892af6-8270-7ced-86c1-929b50dadcb5"
+assert p["cwd"]==os.getcwd() and p["sandbox"]=="workspace-write" and p["approvalPolicy"]=="on-request"
+send(id=2,result=dict(thread=dict(id=thread),cwd=os.getcwd(),approvalPolicy="on-request",approvalsReviewer="user",sandbox=dict(type="workspaceWrite",networkAccess=False,writableRoots=[])))
+msg2=receive()
+assert msg2["method"]=="turn/start" and msg2["params"]["sandboxPolicy"]["networkAccess"]==False
+send(id=3,result={"turn":{"id":"turn"}})
+ctx=dict(threadId=thread,turnId="turn")
+if msg["method"]=="thread/start":
+    assert Path("file").read_text()=="base"
+    params=dict(**ctx,itemId="item",command="echo **literal**",cwd=os.getcwd())
+    method="item/commandExecution/requestApproval"
+    send(method=method,id=9,params=dict(params,turnId="wrong"))
+    assert receive()=={"id":9,"result":{"decision":"decline"}}
+    send(method=method,id=10,params=params)
+    assert receive()=={"id":10,"result":{"decision":"accept"}}
+    send(method=method,id=11,params=dict(params,itemId="another"))
+    assert receive()=={"id":11,"result":{"decision":"decline"}}
+    request={"network":{"enabled":True},"fileSystem":None}
+    send(method="item/permissions/requestApproval",id=12,params=dict(**ctx,itemId="network",permissions=request))
+    replies=[receive(),receive()]
+    assert {"id":12,"result":{"permissions":request,"scope":"turn"}} in replies
+    msg=next(v for v in replies if "method" in v)
+    assert msg["method"]=="turn/steer"
+    params=msg["params"]
+    assert params["expectedTurnId"]=="turn" and params["threadId"]==thread
+    assert params["input"][0]["text"]=="extra"
+    Path("file").write_text("implemented")
+    send(id=msg["id"],result={"turnId":"turn"})
+else:
+    assert msg["method"]=="thread/resume" and p["threadId"]==thread
+    assert Path("file").read_text()=="implemented"
+    Path("file").write_text("resumed")
+send(method="item/completed",params=dict(**ctx,item={"type":"agentMessage","text":"done"}))
+send(method="turn/completed",params={"threadId":thread,"turn":{"id":"turn","status":"completed"}})
+"#).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = serde_json::json!({"provider":"codex","executable":exe,"workspace":repo,"background":true,
+        "workspaces":[{"name":"example","path":repo,"worktree":true,"worker":true}]});
+    fs::write(root.join("settings"), cfg.to_string()).unwrap();
+    let call = |args: &[&str]| temp.run(&db(args));
+    json(call(&["add", "example", "--meta", "workspace=example"]));
+    json(call(&["message", "1", "1", "implementation test"]));
+    let preview = json(call(&["agent-preview", "1", "settings"]));
+    assert_eq!(preview["permission_mode"], "workspace-write");
+    let checkout = PathBuf::from(preview["workspace"].as_str().unwrap());
+    assert!(!checkout.exists());
+    let start = |rev: &str| json(call(&["agent-run", "1", rev, "settings", "--send"]));
+    assert_eq!(start("2")["state"], "running");
+    let wait = |question: Option<i64>| {
+        let begin = Instant::now();
+        loop {
+            let run = json(call(&["agent-status", "1"]));
+            if let Some(id) = question {
+                let qs = json(call(&["questions"]));
+                if qs[0]["id"] == id {
+                    return qs[0].clone();
+                }
+            } else if run["state"] == "review" {
+                return run;
+            }
+            assert!(
+                begin.elapsed() < Duration::from_secs(15) && run["state"] == "running",
+                "{run}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let q = wait(Some(1));
+    assert_eq!(q["run_id"], 1);
+    assert!(q["body"].as_str().unwrap().contains("echo **literal**"));
+    fails(call(&["questions", "1", "1"]), "TUI");
+    // Simulate the TUI's recorded decision inside this synthetic database.
+    let conn = rusqlite::Connection::open(root.join("agent.db")).unwrap();
+    conn.execute(
+        "UPDATE local_question SET answer_option=1,answered_at=created_at WHERE id=1",
+        [],
+    )
+    .unwrap();
+    wait(Some(2));
+    assert!(call(&["questions", "2", "2"]).status.success());
+    assert!(
+        wait(Some(3))["title"]
+            .as_str()
+            .unwrap()
+            .contains("ターン終了まで")
+    );
+    conn.execute(
+        "UPDATE local_question SET answer_option=1,answered_at=created_at WHERE id=3",
+        [],
+    )
+    .unwrap();
+    json(call(&["message", "1", "2", "extra"]));
+    let steer = json(call(&["agent-preview", "1", "settings"]));
+    assert_eq!(steer["prompt"], "extra");
+    assert_eq!(steer["steer"], true);
+    assert_eq!(start("3")["id"], 1);
+    let finished = wait(None);
+    assert_eq!(
+        fs::read_to_string(repo.join("file")).unwrap(),
+        "private changes"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("file")).unwrap(),
+        "implemented"
+    );
+    assert_eq!(json(call(&["conversation", "1"]))[1]["run_id"], 1);
+    json(call(&["message", "1", "4", "continue"]));
+    assert_eq!(
+        json(call(&["agent-preview", "1", "settings"]))["resume_session"],
+        finished["session_id"]
+    );
+    start("5");
+    wait(None);
+    assert_eq!(
+        fs::read_to_string(checkout.join("file")).unwrap(),
+        "resumed"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("file")).unwrap(),
+        "private changes"
+    );
+
+    // Do not switch back or start the agent after the user changes branches.
+    git(&["-C", checkout.to_str().unwrap(), "switch", "-c", "personal"]);
+    json(call(&["message", "1", "6", "continue again"]));
+    start("7");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let run = json(call(&["agent-status", "1"]));
+        if run["state"] != "running" {
+            assert_eq!(run["state"], "failed");
+            assert!(
+                run["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("refusing to overwrite")
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read_to_string(checkout.join("file")).unwrap(),
+        "resumed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_hooks_relay_only_this_runs_permission_and_progress() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let temp = Temp::new();
+    let root = temp.0.canonicalize().unwrap();
+    let exe = root.join("claude");
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        &exe,
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, shlex
+sys.stdin.read()
+assert os.environ["LAZYGTD_WORKER_HOOKS"]=="1"
+hooks=json.loads(sys.argv[sys.argv.index("--settings")+1])["hooks"]
+def call(event):
+    cmd=shlex.split(hooks[event][0]["hooks"][0]["command"])
+    payload={"hook_event_name":event,"tool_name":"Bash","tool_input":{"command":"test fixture"}}
+    return json.loads(subprocess.check_output(cmd,input=json.dumps(payload),text=True))
+assert call("PostToolUse")=={}
+assert call("PermissionRequest")["hookSpecificOutput"]["decision"]["behavior"]=="deny"
+print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":"refused"}))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        root.join("cfg"),
+        serde_json::json!({"provider":"claude","mode":"trusted","worker_hooks":true,
+        "workspace":project,"executable":exe})
+        .to_string(),
+    )
+    .unwrap();
+    let call = |args: &[&str]| temp.run(&db(args));
+    json(call(&["add", "task"]));
+    json(call(&["message", "1", "1", "test"]));
+    let cmd = Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", &root)
+        .args(db(&["agent-run", "1", "2", "cfg", "--send"]))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let begin = Instant::now();
+    loop {
+        let q = json(call(&["questions"]));
+        if q[0]["run_id"] == 1 {
+            assert!(q[0]["body"].as_str().unwrap().contains("test fixture"));
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(12));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fails(call(&["questions", "1", "1"]), "TUI");
+    assert!(call(&["questions", "1", "2"]).status.success());
+    assert_eq!(json(cmd.wait_with_output().unwrap())["result"], "refused");
 }

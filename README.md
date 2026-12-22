@@ -198,11 +198,80 @@ SHA256SUMS, bundled notices and GitHub build provenance, not OS signatures. When
 
 ### Agent handoff (preview)
 
+Run the binary directly. No shell function, worker scripts, background
+orchestrator or approval hook is required. Choose how to use the desk.
+
+| Launch | What happens when you write a message |
+| --- | --- |
+| `lazygtd` | Uses the work profile's `agent.json` if present. Otherwise saves messages locally as unsent. |
+| `lazygtd --no-agent` | Skips the work profile's agent configuration. |
+| `lazygtd --agent-config agent.json` | Shows the configured destination and prompt. Press `y` to run or `Esc` to leave the message queued. |
+| `lazygtd --watch-agents /path/to/claude` | Adds live Claude Code sessions. Forwarding requires a separately running orchestrator. |
+
+For example, save this as `agent.json` with absolute paths for your machine.
+Install and authenticate Codex separately.
+
+```json
+{
+  "provider": "codex",
+  "executable": "/home/me/.local/bin/codex",
+  "workspace": "/home/me/src/project",
+  "background": true,
+  "max_parallel": 2,
+  "inbox_review": true
+}
+```
+
+Open `lazygtd --agent-config agent.json`. For a persistent default, put the file
+beside `work.sqlite3` in your private profile. Only the normal work TUI reads
+that default. An explicit config takes precedence. `--demo`, `--db PATH`,
+`--watch-agents` and CLI subcommands skip automatic loading.
+
+Press `0` then `N` for a new request, or pick a task and press Enter to write.
+Review the prompt (Space to continue), then press `y` to send. With this
+example Codex runs in the background and records its reply even if you
+close the TUI. New Inbox items also get a [review prompt](docs/dispatcher.md).
+Press Esc to leave a note alone or `s` on an Inbox item to request a review.
+To send a queued message later, open the same DB with that option, press
+`0`, pick the item with `j`/`k` and press `s` to preview it. Each queued or
+running item has its own row. The reply appears on the item. A separate
+process watching the same DB can read pending messages even before you
+confirm. Use a separate `--db PATH` if you already run such a watcher.
+
+For implementation, add a trusted Git root to the Codex configuration above.
+
+```json
+{
+  "workspaces": [
+    {"name":"app","path":"/home/me/src/app","worktree":true,"worker":true}
+  ]
+}
+```
+
+Press `0`, then `N`, enter `/work app Fix the failing test` and confirm the
+preview. This opts that item into a writable worktree. You can send follow-up
+instructions, review permission requests and resume the same thread. See
+[implementation workers](docs/workers.md).
+
+For Claude Code, change the provider to `claude` and point the executable at
+Claude Code. For other noninteractive agents, use a trusted executable that
+reads a prompt on stdin and writes a UTF-8 report to stdout.
+
+```json
+{"provider":"command","mode":"trusted","name":"local-agent","executable":"/home/me/bin/my-agent","args":["--stdin"],"workspace":"/home/me/src/project"}
+```
+
+The arguments are literal, optional and visible in the preview and process
+list. Keep secrets out of them. A command runs with your permissions and
+can write or send data. Only use a program and arguments you trust.
+See the [command protocol and limits](docs/trusted-launch.md#ほかの-cli-を使う).
+
+#### Following work
+
 GTD box, assignee and agent run are independent. `2 次の行動` lists only what
-you move next: a next action that waits for the agent (assigned to the agent, or
-one you just wrote to) shows under `4 連絡待ち` with `AI ·` until the agent
-replies or hands it back. One mark before the title tells where your words
-stand: `◌` waits for the orchestrator (or the next run) to pick them up, a
+you move next. While an agent holds a next action, look for it in the
+Agents pane. One mark before the title tells where your words stand.
+`◌` means the message is queued and a
 spinning `⠋` means an agent has them or is running. An unread agent reply
 turns the row's text green (the cursor on it is green, too) and lifts the row
 to the top of its box, below a live approval, until you read it; the other rows
@@ -221,7 +290,7 @@ when and on whom it waits (`11/24〜 who · 題名`, the year only when it is no
 this one's).
 
 The Agents pane (`エージェント`) sits on top of the boxes, as tall as half a
-box, as `4 連絡待ち` is. It lists each agent at work with the same marks: the
+box, as `4 連絡待ち` is. With the optional `--watch-agents` integration it also lists the
 orchestrator (`窓口`), each worker bound to an item (the first line of the
 item's directions is `worker: <session name>`) that holds your words, waits for
 them or runs, and lazygtd's own runs. A row names the item and what the agent
@@ -257,21 +326,16 @@ AI task, then press `s`. Or press Enter and write a follow-up directly in the
 reply box. This uses a fake agent, returns the task to `2 次の行動`, and keeps
 it open for your review.
 
-For a real run, make a local JSON file, e.g. `agent.json`:
+#### Running from the CLI
 
-```json
-{"provider":"codex","executable":"/home/me/.local/bin/codex","workspace":"/home/me/src/project"}
-```
-
-Use `"claude"` instead of `"codex"` to select Claude Code, and optionally add a
-`"model"`. The workspace must be an existing absolute path you trust. Install
-and authenticate the official tool separately; configure the absolute path to the trusted official executable. Verify which
+For the built-in Codex and Claude Code providers, you may also specify a
+`"model"`. The workspace must be an existing absolute path you trust. Verify which
 account you are using. Use a trusted official CLI and workspace; the provider's own settings and
 capabilities are outside lazygtd's isolation boundary. File tools are not
 requested by default; `allow_file_reads: true` explicitly requests read-only
 file tools. `"mode": "trusted"` launches the CLI with your normal settings
 instead (see below). Don't use this as a sandbox or send work data without authorization.
-There is no automatic launch or credential registration.
+The default configuration requires confirmation and never registers credentials.
 
 1. Set assignee and directions with TUI, or run `assign ID REV agent` and
    `instruct ID REV "directions"` (each edit increments the revision).
@@ -288,7 +352,7 @@ There is no automatic launch or credential registration.
 
 The worker cannot mark a GTD task complete via its response. The app reserves
 at most one active run per task; the exit status and provider protocol
-determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v13 databases use the same v14
+determine the result. A report or failure makes the task visible in Next Actions under your responsibility. Fresh setup and existing v1–v14 databases use the same v15
 schema; older binaries cannot open a migrated database. See [storage design and spec progress](docs/spec-progress.md).
 
 #### Two launch modes
@@ -300,7 +364,8 @@ schema; older binaries cannot open a migrated database. See [storage design and 
   arbitrary or untrusted repositories.
 - **Trusted (explicit opt-in only).** For work that is more than reading:
   implementation, pushing your own branch, or drafting text to post
-  elsewhere. lazygtd launches the official CLI with your normal settings, so
+  elsewhere. lazygtd launches the official CLI with your normal settings or
+  runs your configured command, so
   whether the agent can write, push or post is decided by the CLI's
   permission settings and your own hooks, not by lazygtd. Only choose it
   with a CLI configuration you already rely on to guard approvals and
@@ -316,16 +381,16 @@ rules file is passed. Demo mode cannot use either mode. See
 Optional integrations:
 - [GitHub PR monitoring](docs/pr-watch.md) while the TUI runs: public repositories, or private ones with `--watch-private`.
 - [Resume an exact Codex or Claude Code session](docs/agent-sessions.md).
-- [Background and parallel runs](docs/background-runs.md) (trusted Claude Code only).
+- [Background and parallel runs](docs/background-runs.md) (Codex or trusted Claude Code).
 - [Choose a workspace per item](docs/workspaces.md), optionally in a git worktree.
 - [Answer approvals, send confirmations and permission prompts in the TUI](docs/approval-hook.md), handed to your own hooks.
 - [A dispatcher item](docs/dispatcher.md) that hears about new inbox items and sorts them with the CLI.
 - [Live, narrowly scoped Codex and Claude review](docs/approvals.md) (read-only mode only).
 
-General command approvals from lazygtd itself, always-on automation, and
-import from the old Hub are outside this scope. Real runs are foreground in the
-launching terminal unless a trusted configuration opts into background runs; a forced process shutdown may leave an active record
+Only implementation workers and opt-in Claude hooks relay live permission
+decisions. Import from the old Hub is outside this scope. Real runs are foreground in the
+launching terminal unless the configuration opts into background runs. A forced process shutdown may leave an active record
 that needs manual recovery. After verifying the worker really stopped, run
 `agent-recover ID RUN --confirmed-stopped`. This only repairs the local record,
-it does not stop a live process. Demo mode never calls either CLI. Work data is
+it does not stop a live process. Demo mode never calls any configured agent. Work data is
 not synchronized with dotfiles or Linear.

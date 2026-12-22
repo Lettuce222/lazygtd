@@ -166,7 +166,7 @@ lazygtd --db "$LAZYGTD_DB" agent-report "$LAZYGTD_ITEM" --run "$LAZYGTD_RUN" --b
   event は kind `reply`、actor は `agent`（`--by NAME` で `agent:NAME`）。
 - `question-import JSON` の JSON に `run_id` を書くと、問いがその実行に結ばれる。`item_id` が要り、
   RUN がその項目の動いている実行でなければ断る。`questions` の一覧に `run_id` が出る。
-- バックグラウンドの実行（[background-runs.md](background-runs.md)）でも、環境変数は `claude --bg` に渡す。
+- [バックグラウンドの実行](background-runs.md)でも、環境変数は Codex の `codex exec`、Claude Code の `claude --bg` に渡す。Claude Code の場合、
   セッションに届くかは CLI の動きによる。届かないときは、セッション名 `lazygtd-<項目>-<実行>` から読み取れる。
 
 ## 問いの答えを届ける
@@ -182,7 +182,7 @@ lazygtd からの答えです（承認ではありません）
 答え: <選んだ選択肢の番号と文面、または書いた文>
 ```
 
-- TUI を `--agent-config` で開いていれば、10 秒ごとに送る待ちの答えを送る。CLI では
+- TUI にエージェントの設定があれば、10 秒ごとに送る待ちの答えを送る。CLI では
   `lazygtd question-deliver QUESTION CONFIG` で送る（実行が動いていれば断り、送る待ちのまま）。
 - 送れなかったら、項目の詳細に「届いていません」と理由を出す。TUI の `R` か `question-deliver` で送り直す。
   `question-status QUESTION` は状態（`pending` `sent` `failed`）と理由、送った実行を JSON で出す。
@@ -229,4 +229,4 @@ lazygtd からの答えです（承認ではありません）
 どの書き込みも event の表に 1 行を残す（kind は `add` `move` `done` `archive` `reopen` `retitle` `edit-body`
 `assign` `instruct` `message` `reply` `plan-meta` `step-attach` `step-detach` `step-reorder`）。
 ステップの繰り上げなどの規則による変更は、actor `system:planning` で残る。
-DB の版は v14（v13 で発言の届け先、v14 で問いの action を足した）。v1〜v13 の DB は開いたときに移行し、古いアプリでは開けなくなる。
+DB の版は v15（実行履歴の provider に `command` を追加）。v1〜v14 の DB は開いたときに移行し、古いアプリでは開けなくなる。

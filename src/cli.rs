@@ -18,7 +18,9 @@ const USAGE: &str = "lazygtd: standalone local GTD\n\
 Usage: lazygtd [--demo | --db PATH] [COMMAND]\n\
 No command: open TUI; --demo uses disposable in-memory data.
 \
---agent-config PATH opens TUI with opt-in, confirmed remote dispatch.\n\
+--agent-config PATH opens TUI with confirmed dispatch (codex, claude, or a trusted command).\n\
+The work TUI uses agent.json beside work.sqlite3 if present. --no-agent skips that file.\n\
+Without a config, messages stay local until collected. Select a queued item with 0, then s to preview with a config.\n\
 --watch-github-curl /absolute/path/to/curl enables unauthenticated public PR checks while TUI runs.\n\
 --watch-github /absolute/path/to/gh uses an existing official GitHub CLI login instead.\n\
 --watch-private (with --watch-github) also reads private repositories the gh login can read.\n\
@@ -37,7 +39,7 @@ Agent: message ID REV TEXT | reply ID REV --as agent (TEXT | -) | conversation I
        agent-report ID --run RUN (TEXT | -) (a running agent's report)\n\
        assign ID REV me|agent | instruct ID REV TEXT | agent-status ID [CONFIG]\n\
        agent-preview ID CONFIG | agent-run ID REV CONFIG --send\n\
-       agent-cleanup ID RUN CONFIG (remove a finished background session)\n\
+       agent-cleanup ID RUN CONFIG (remove a finished Claude background session)\n\
        agent-progress ID CONFIG (the run's Claude Code task list)\n\
        dispatch-queue CONFIG (tell dispatcher_item about new inbox items; send with agent-run)\n\
        --demo agent-simulate ID REV\n\
@@ -382,6 +384,7 @@ fn work_path() -> Result<PathBuf> {
 #[derive(Default)]
 struct TuiOptions<'a> {
     agent: Option<&'a str>,
+    no_agent: bool,
     gh: Option<&'a str>,
     curl: Option<&'a str>,
     private: bool,
@@ -398,8 +401,14 @@ fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
     let mut options = TuiOptions::default();
     while !flags.is_empty() {
         flags = match flags {
-            ["--agent-config", value, rest @ ..] if options.agent.is_none() => {
+            ["--agent-config", value, rest @ ..]
+                if options.agent.is_none() && !options.no_agent =>
+            {
                 options.agent = Some(value);
+                rest
+            }
+            ["--no-agent", rest @ ..] if options.agent.is_none() && !options.no_agent => {
+                options.no_agent = true;
                 rest
             }
             ["--watch-github", value, rest @ ..]
@@ -461,6 +470,22 @@ fn open_tui<'a>(mut flags: &[&'a str], demo: bool) -> Result<Action<'a>> {
 }
 
 pub fn run(args: &[OsString]) -> Result<()> {
+    if matches!(args,[arg] if arg=="worker-hook") {
+        if let Err(error) = crate::agent::worker_hook::run() {
+            eprintln!("worker-hook: {error}");
+            println!(
+                "{}",
+                serde_json::json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny"}}})
+            );
+        }
+        return Ok(());
+    }
+    if let [arg, db] = args
+        && arg == "--internal-codex-worker"
+        && !std::io::stdin().is_terminal()
+    {
+        return crate::agent::codex_worker(std::path::Path::new(db));
+    }
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         println!("{USAGE}");
         return Ok(());
@@ -493,6 +518,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         rest.as_slice(),
         [] | [
             "--agent-config"
+                | "--no-agent"
                 | "--watch-github"
                 | "--watch-github-curl"
                 | "--watch-private"
@@ -523,6 +549,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
     }
 
+    let work_profile = !demo && db.is_none();
     let mut profile_path = None;
     let mut store = if demo {
         Sqlite::rich_demo()?
@@ -543,10 +570,13 @@ pub fn run(args: &[OsString]) -> Result<()> {
     };
     match action {
         Action::Tui(options) => {
-            let config = options
-                .agent
-                .map(|p| crate::agent::Config::load(std::path::Path::new(p)))
-                .transpose()?;
+            let config = if let Some(path) = options.agent {
+                Some(crate::agent::Config::load(std::path::Path::new(path))?)
+            } else if work_profile && !options.no_agent && options.agents.is_none() {
+                crate::agent::Config::work_default(&work_path()?.with_file_name("agent.json"))?
+            } else {
+                None
+            };
             let watcher = match (options.gh, options.curl) {
                 (Some(gh), None) => {
                     let watcher = crate::pr_watch::Watcher::new(std::path::Path::new(gh))?;
@@ -714,9 +744,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
         Action::Questions => print_json(&store.questions(crate::questions::now())?)?,
         Action::Answer(id, choice) => {
             let answer = crate::questions::Answer::Choice(choice);
-            if store
-                .question_kind(id)?
-                .is_some_and(|kind| crate::questions::approves(kind, answer))
+            if (choice == 1 && store.worker_permission(id)?)
+                || store
+                    .question_kind(id)?
+                    .is_some_and(|kind| crate::questions::approves(kind, answer))
             {
                 return Err(
                     "承認は TUI で答えてください（CLI からは 2: 見送るだけを書けます）".into(),

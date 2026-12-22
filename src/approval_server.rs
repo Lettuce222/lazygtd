@@ -179,7 +179,7 @@ impl Review {
 /// Builds a response to exactly the server request id, never to an unsolicited
 /// narrative or opaque command string. A request from a different run can
 /// never be accepted; its own JSON-RPC request gets an explicit denial.
-fn deny(message: &Value, cancel: bool) -> Option<Value> {
+pub(crate) fn deny(message: &Value, cancel: bool) -> Option<Value> {
     let method = message["method"].as_str()?;
     let id = message.get("id")?;
     if !(id.is_string() || id.as_i64().is_some() || id.as_u64().is_some()) {
@@ -295,18 +295,28 @@ impl Io {
     }
 
     pub(crate) fn receive(&mut self) -> io::Result<Value> {
-        self.frames += 1;
-        if self.frames > MAX_FRAMES {
-            return Err(fail("too many app-server frames"));
-        }
+        self.poll(Duration::MAX)?.ok_or_else(timed_out)
+    }
+
+    pub(crate) fn poll(&mut self, interval: Duration) -> io::Result<Option<Value>> {
         let left = self
             .deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(timed_out)?;
-        self.stream.recv_timeout(left).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => timed_out(),
-            mpsc::RecvTimeoutError::Disconnected => fail("app-server closed before completion"),
-        })?
+        match self.stream.recv_timeout(left.min(interval)) {
+            Ok(value) => {
+                self.frames += 1;
+                if self.frames > MAX_FRAMES {
+                    return Err(fail("too many app-server frames"));
+                }
+                value.map(Some)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if left > interval => Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(fail("app-server closed before completion"))
+            }
+        }
     }
 
     fn reply_to_server_request(&self, message: &Value) -> io::Result<bool> {
@@ -318,7 +328,7 @@ impl Io {
         Ok(false)
     }
 
-    fn wait_response(&mut self, id: i64) -> io::Result<Value> {
+    pub(crate) fn wait_response(&mut self, id: i64) -> io::Result<Value> {
         loop {
             let value = self.receive()?;
             if self.reply_to_server_request(&value)? {

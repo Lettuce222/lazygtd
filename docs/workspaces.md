@@ -19,7 +19,10 @@
 - `workspaces`（32 件まで）: `name` は ASCII の英数字と `.` `_` `-` で 64 文字まで、
   重ならないこと。`path` は `workspace` と同じ決まり（絶対パスのある
   フォルダ、ホームやルートでない）で、読み込むときと起動の直前に確かめる。
-- `worktree`（trusted の Claude Code だけ）: `--worktree lazygtd-<項目の ID>` を付けて
+- Codex の [実装 worker](workers.md) では `background` を有効にし、Git ルートの候補に
+  `"worktree": true` と `"worker": true` を指定する。その候補を選んだ項目は trusted で動く。
+  全体が trusted の場合は Codex の `worktree` だけでも実装用になる。
+- trusted の Claude Code での `worktree` は `--worktree lazygtd-<項目の ID>` を付けて
   起動し、CLI に git の worktree を作らせる。同じ項目は同じ名前を使う。
 - 項目で選ぶ: `lazygtd meta ID REV workspace NAME`、作るときなら
   `add ... --meta workspace=NAME`。TUI では `t` で `workspace=NAME`。

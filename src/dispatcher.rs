@@ -13,6 +13,20 @@ CREATE TABLE dispatch_seen (
 ) STRICT;
 ";
 
+/// The built-in desk works on the item itself. A plain Inbox entry can be
+/// previewed before any message is saved or any external agent is started.
+pub const INBOX_REVIEW: &str = "この Inbox 項目を整理してください。質問には答え、依頼には次の行動を提案し、メモなら参考資料として要約してください。判断が必要なら一つ質問してください。外部への投稿や変更はしないでください。";
+
+pub fn reviewable(item: &Item) -> bool {
+    item.box_id == "inbox"
+        && !item.done
+        && !item.archived
+        && !item.agent_active
+        && !item.pending_message
+        && !item.agent_turn
+        && item.instructions.is_empty()
+}
+
 /// Open inbox items that were never announced, oldest first, excluding the
 /// dispatcher itself. At most 50 at a time.
 pub fn unseen(c: &Connection, dispatcher: i64) -> Result<Vec<(i64, String)>> {

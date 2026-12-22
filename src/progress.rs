@@ -1,7 +1,11 @@
 //! Read a Claude Code session's task list (goal, steps, which one is in
 //! progress) from `<claude home>/tasks/<session>/<n>.json`. Anything that
 //! cannot be read is skipped; the caller falls back to the run's activity.
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +29,18 @@ struct TaskFile {
     status: String,
     #[serde(default)]
     metadata: serde_json::Value,
+}
+
+pub fn claude_home(inherit_env: bool) -> Option<PathBuf> {
+    inherit_env
+        .then(|| std::env::var_os("CLAUDE_CONFIG_DIR"))
+        .flatten()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })
+        .filter(|path| path.is_absolute())
 }
 
 fn clean(s: &str, max: usize) -> String {

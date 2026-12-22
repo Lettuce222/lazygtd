@@ -99,16 +99,9 @@ impl Watch {
                 executable.display()
             ));
         }
-        let home = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(|home| PathBuf::from(home).join(".claude"))
-            })
-            .filter(|path| path.is_absolute());
         Ok(Self {
             executable: executable.to_owned(),
-            home,
+            home: crate::progress::claude_home(true),
         })
     }
 
@@ -246,10 +239,12 @@ pub enum Phase {
 /// Who a row is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Who {
+    /// Start a new task with the configured provider, including on an empty DB.
+    Intake,
     Orchestrator,
     Worker(String),
-    /// A run lazygtd started itself (`--agent-config`).
-    Run,
+    /// A queued or running item. Each has its own conversation and send action.
+    Run(i64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,7 +280,7 @@ fn worker_session<'a>(item: &Item, sessions: Option<&'a [Session]>) -> Option<&'
 /// The rows of the pane: the orchestrator when it has something or is
 /// listed, and each worker that holds the turn, waits for its words, or is
 /// running, busiest first (the orchestrator first among equals). `sessions` is `None` while the CLI is not read.
-pub fn rows(items: &[Item], sessions: Option<&[Session]>) -> Vec<Row> {
+pub fn rows(items: &[Item], sessions: Option<&[Session]>, direct: bool) -> Vec<Row> {
     let listed = |name: &str| sessions.and_then(|s| s.iter().find(|s| s.name == name));
     let mut rows: Vec<Row> = Vec::new();
     let mut add = |who: Who, phase: Phase, item: i64, session: Option<&Session>| {
@@ -317,9 +312,12 @@ pub fn rows(items: &[Item], sessions: Option<&[Session]>) -> Vec<Row> {
         } else {
             Phase::Idle
         };
+        if item.agent_active || (direct && (item.pending_message || item.agent_turn)) {
+            add(Who::Run(item.id), phase, item.id, None);
+            continue;
+        }
         let who = match worker {
             Some(name) => Who::Worker(name.to_owned()),
-            None if item.agent_active => Who::Run,
             None => Who::Orchestrator,
         };
         add(who, phase, item.id, session);
@@ -419,7 +417,7 @@ mod tests {
         let idle = item(4, "worker: impl-c");
         let mut run = item(5, "plain instructions");
         run.agent_active = true;
-        let rows = rows(&[queued, working, asked, idle, run], None);
+        let rows = rows(&[queued, working, asked, idle, run], None, false);
         assert_eq!(
             rows.iter()
                 .map(|r| (r.who.clone(), r.phase, r.item))
@@ -427,7 +425,7 @@ mod tests {
             [
                 (Who::Orchestrator, Phase::Working, Some(3)),
                 (Who::Worker("impl-b".into()), Phase::Working, Some(2)),
-                (Who::Run, Phase::Working, Some(5)),
+                (Who::Run(5), Phase::Working, Some(5)),
                 (Who::Worker("impl-a".into()), Phase::Queued, Some(1)),
             ]
         );
@@ -454,7 +452,7 @@ mod tests {
             session("chore-watch", true, false),
             session("chore-busy", true, true),
         ];
-        let rows = rows(&[bound, replied, done], Some(&sessions));
+        let rows = rows(&[bound, replied, done], Some(&sessions), false);
         assert_eq!(
             rows.iter()
                 .map(|r| (r.who.clone(), r.phase, r.item))
@@ -478,7 +476,7 @@ mod tests {
         let mut second = item(2, "worker: impl-a");
         second.agent_turn = true;
         let sessions = [session("impl-a", true, false)];
-        let rows = rows(&[first, second], Some(&sessions));
+        let rows = rows(&[first, second], Some(&sessions), false);
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].item, rows[0].more), (Some(2), 1));
     }
