@@ -129,3 +129,6 @@ public static class FakeRelease {
         [IO.Directory]::Delete($resolved, $true)
     }
 }
+# The last fixture intentionally returns a failing curl exit code. Report the
+# test result to the calling shell only after all assertions and cleanup pass.
+exit 0
