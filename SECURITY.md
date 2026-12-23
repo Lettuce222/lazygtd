@@ -15,7 +15,8 @@ The work TUI automatically reads `agent.json` beside `work.sqlite3` if present.
 Keep this file private. On Unix it must be owned by you and only you may
 write it. Use `--no-agent` to skip it. The optional `inbox_review` only
 offers a preview. Enabling `dispatcher_auto` explicitly allows unattended
-dispatch of Inbox announcements. Background runs can outlive the TUI.
+dispatch of Inbox announcements. Setting `confirm_send` to `false` sends what
+you write in the TUI on Enter, without the preview. Background runs can outlive the TUI.
 
 Agent launches come in two modes. The default read-only mode requests the
 provider's read-only restrictions and skips your hooks, MCP servers and
