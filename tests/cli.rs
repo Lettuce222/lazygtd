@@ -1064,6 +1064,94 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
     rejected(too_many, "max_parallel must be 1 to");
 }
 
+/// A session that ends its turn with a question is listed as `blocked`. Its
+/// reply must reach the item and free its place under `max_parallel`, while
+/// one stopped at a tool call keeps running.
+#[cfg(unix)]
+#[test]
+fn a_blocked_background_run_ends_only_when_its_turn_is_over() {
+    use serde_json::json;
+    use std::fs;
+    let t = Temp::new();
+    let root = t.0.canonicalize().unwrap();
+    let workspace = root.join("ws");
+    fs::create_dir(&workspace).unwrap();
+    let exe = fake_background_claude(&root);
+    let config = root.join("agent.json");
+    fs::write(
+        &config,
+        json!({"provider":"claude","executable":exe,"workspace":workspace,
+            "mode":"trusted","session_mode":"persist","background":true})
+        .to_string(),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let lazygtd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazygtd"))
+            .env_clear()
+            .env("HOME", &root)
+            .arg("--db")
+            .arg(root.join("agent.db"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let start = |title: &str| {
+        let id = json(lazygtd(&["add", title, "--assignee", "agent"]))["id"].to_string();
+        json(lazygtd(&["instruct", &id, "1", "synthetic directions"]));
+        let run = json(lazygtd(&["agent-run", &id, "2", config, "--send"]));
+        assert_eq!(run["state"], "running");
+        id
+    };
+    let first = start("Synthetic question");
+    set_session_state(&root, "bg00000", "blocked");
+
+    let projects = root.join(".claude/projects/-fixture");
+    fs::create_dir_all(&projects).unwrap();
+    let status = |rows: &[Value]| {
+        let text = rows.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let file = projects.join("00000000-8270-7ced-86c1-929b50dadcb5.jsonl");
+        fs::write(file, text).unwrap();
+        json(lazygtd(&["agent-status", &first, config]))
+    };
+    let says = |stop: &str, part: Value| json!({"type":"assistant","message":{"stop_reason":stop,"content":[part]}});
+    let question = says("end_turn", json!({"type":"text","text":"May I merge it?"}));
+    let user = json!({"type":"user","message":{"content":"yes"}});
+    let thinking = says("end_turn", json!({"type":"thinking","thinking":""}));
+    let intro = says("tool_use", json!({"type":"text","text":"I will run it."}));
+    let tool = says("tool_use", json!({"type":"tool_use","name":"Bash"}));
+    for rows in [
+        // A tool call waits for permission or an answer.
+        vec![intro.clone(), tool.clone()],
+        vec![intro],
+        vec![question.clone(), user.clone(), tool],
+        // The owner answered in the session itself.
+        vec![question.clone(), user.clone()],
+        // The reply is still being written.
+        vec![question.clone(), user, thinking.clone()],
+    ] {
+        let status = status(&rows);
+        assert_eq!(status["state"], "running", "{rows:?}");
+        assert_eq!(status["activity"], "blocked", "{rows:?}");
+    }
+
+    let status = status(&[
+        thinking,
+        question,
+        json!({"type":"user","isSidechain":true,"message":{"content":"subagent"}}),
+        json!({"type":"system","subtype":"turn_duration"}),
+    ]);
+    assert_eq!(status["state"], "review");
+    assert_eq!(status["result"], "May I merge it?");
+    assert_eq!(
+        json(lazygtd(&["show", &first]))["assignee"],
+        "me",
+        "the owner has the turn"
+    );
+    // max_parallel is 1, so this starts only once the first run has ended.
+    start("Synthetic next");
+}
+
 #[cfg(unix)]
 #[test]
 fn codex_worker_outlives_agent_run_and_finishes_without_polling_a_provider() {

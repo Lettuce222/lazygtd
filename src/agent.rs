@@ -1550,6 +1550,8 @@ fn list_sessions(config: &Config) -> Result<Vec<Listed>> {
 
 /// Look up every running background run in the CLI's session list. A
 /// stopped session ends its run with the last reply from its transcript.
+/// So does a blocked one whose turn is over: it asked something in its reply
+/// and waits for the owner, who can only read and answer it once it is here.
 /// Returns how many runs ended.
 pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> {
     if !config.polls_background() {
@@ -1577,14 +1579,22 @@ pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> 
             ended += 1;
             continue;
         };
-        match session.state.as_deref() {
-            Some("done" | "stopped") => {
-                let native = session
-                    .session_id
-                    .as_deref()
-                    .filter(|id| sessions::valid_id(id));
-                let report = native
-                    .and_then(|id| config.claude_home.as_deref().and_then(|home| last_reply(home, id)))
+        let state = session.state.as_deref();
+        let native = session
+            .session_id
+            .as_deref()
+            .filter(|id| sessions::valid_id(id));
+        let reply = if matches!(state, Some("done" | "stopped" | "blocked")) {
+            native.and_then(|id| last_reply(config.claude_home.as_deref()?, id))
+        } else {
+            None
+        };
+        let waiting = state == Some("blocked") && !reply.as_ref().is_some_and(|r| r.turn_over);
+        match state {
+            Some("blocked") if waiting => store.progress(run.run_id, "blocked")?,
+            Some("done" | "stopped" | "blocked") => {
+                let report = reply
+                    .map(|r| r.text)
                     .unwrap_or_else(|| {
                         format!("セッションは終わりましたが、最後の返事を読めませんでした。`claude logs {handle}` で確かめてください。")
                     });
@@ -1593,13 +1603,9 @@ pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> 
                 }
                 ended += 1;
             }
-            Some("blocked") => store.progress(run.run_id, "blocked")?,
             _ => store.progress(run.run_id, "background")?,
         }
-        if let Some(native) = session
-            .session_id
-            .as_deref()
-            .filter(|id| sessions::valid_id(id))
+        if let Some(native) = native
             && store
                 .latest_run(run.item_id)?
                 .is_some_and(|r| r.id == run.run_id && r.state == "running")
@@ -1610,8 +1616,15 @@ pub fn poll_background(store: &mut dyn Store, config: &Config) -> Result<usize> 
     Ok(ended)
 }
 
+struct Reply {
+    text: String,
+    /// The transcript ends with this reply. False while a tool call waits
+    /// for permission or an answer, or once someone wrote back.
+    turn_over: bool,
+}
+
 /// The last top-level assistant text in a Claude Code transcript.
-fn last_reply(home: &Path, session: &str) -> Option<String> {
+fn last_reply(home: &Path, session: &str) -> Option<Reply> {
     const TAIL: u64 = 8 * 1024 * 1024;
     let file = format!("{session}.jsonl");
     let path = fs::read_dir(home.join("projects"))
@@ -1626,11 +1639,18 @@ fn last_reply(home: &Path, session: &str) -> Option<String> {
         handle.seek(SeekFrom::Start(len - TAIL)).ok()?;
     }
     let mut text = String::new();
+    let mut turn_over = false;
     for line in BufReader::new(handle.take(TAIL)).split(b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(&line.ok()?) else {
             continue;
         };
-        if v["type"] != "assistant" || v["isSidechain"] == true {
+        if v["isSidechain"] == true {
+            continue;
+        }
+        if v["type"] == "user" {
+            turn_over = false;
+        }
+        if v["type"] != "assistant" {
             continue;
         }
         let parts = v["message"]["content"]
@@ -1641,12 +1661,18 @@ fn last_reply(home: &Path, session: &str) -> Option<String> {
             .filter_map(|part| part["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        // One message is written as several rows, so a row without text
+        // (thinking) does not end the turn even when it says `end_turn`.
+        turn_over = !parts.trim().is_empty()
+            && v["message"]["stop_reason"]
+                .as_str()
+                .is_some_and(|reason| !matches!(reason, "tool_use" | "pause_turn"));
         if !parts.trim().is_empty() {
             text = parts;
         }
     }
     let text = clean(&text);
-    (!text.trim().is_empty()).then_some(text)
+    (!text.trim().is_empty()).then_some(Reply { text, turn_over })
 }
 
 /// Remove a finished background run's session with the CLI's own command.

@@ -64,7 +64,11 @@ Codex と Claude Code は、`background` を有効にすると TUI を閉じて�
     （`~/.claude/projects/*/<セッションの UUID>.jsonl`、`inherit_env` なら
     `CLAUDE_CONFIG_DIR`）の最後の assistant の文から取る。読めなければ、
     `claude logs <id>` で確かめるよう書く。
-  - `blocked`: 実行は動いたまま、activity を `blocked` にする。`claude attach <id>` で答える。
+  - `blocked` で、記録が assistant の文で終わっている: 質問などで発言を終えて、返事を待っている。
+    `done` と同じく最後の返事を取り込んで実行を終わりにし、`max_parallel` の枠を空ける。
+    返事は lazygtd の項目に書く。
+  - それ以外の `blocked`（ツールの許可や選択を待っている、記録を読めないなど）: 実行は動いたまま、
+    activity を `blocked` にする。`claude attach <id>` で答える。
   - 一覧に無い: 外で消されたとみなし、実行を失敗にする。
 - 設定を渡さない `agent-status ITEM` は、一覧を読まず、記録だけを出す。
 
