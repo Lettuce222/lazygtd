@@ -861,5 +861,98 @@ class StandaloneSyncTest(unittest.TestCase):
             cli.assert_called_once_with(["done", "1", "1", "--by", "lazygtd-watch"])
 
 
+def result(link, author="U2", body="> <@U1|me> please", channel="#general"):
+    return (f"### Result 1 of 1\nChannel: {channel} (ID: C1)\nFrom: A <a@example.com> (ID: {author}) \n"
+            f"Message_ts: 1.2\nPermalink: [link]({link})\nText: \n{body}\n\n---\n\n")
+
+
+THREAD = ("=== THREAD PARENT MESSAGE ===\nFrom: a <a@example.com> (U2)\nMessage TS: 1796959275.819869\n> hi\n"
+          "> From: me (U1)\n> Message TS: 1999999999.000000\n"
+          "--- Reply 1 of 1 ---\nFrom: me <m@example.com> (U1)\nMessage TS: 1796960470.000001\n> ok\n")
+
+
+class SlackMcpTest(unittest.TestCase):
+    CFG = {"server": "example-slack", "user": "U1"}
+    SEARCH = {"keywords": ["<@U1>"], "filters": "after:2026-10-29", "channel_types": "public_channel,private_channel"}
+
+    def updates(self, *calls, items=(), seen=()):
+        with mock.patch.object(watch, "claude_calls", side_effect=calls) as run:
+            return (*watch.slack_mcp_updates(self.CFG, list(items), set(seen), NOW, Path(".")), run)
+
+    def test_setting(self):
+        self.assertTrue(watch._valid_setting("slack_mcp", self.CFG))
+        for bad in ([], {"server": "x"}, {"server": "a b", "user": "U1"}, dict(self.CFG, model="--x")):
+            self.assertFalse(watch._valid_setting("slack_mcp", bad))
+
+    def test_only_mentions_by_others(self):
+        text = result(M1) + result(M2, author="U1") + result(M2, body="> related") + \
+            result(M2, body="> <@U12> not me")
+        self.assertEqual([m["key"] for m, _ in watch.mcp_mentions(text, "U1")], [K1])
+
+    def test_quoted_headers_are_not_trusted(self):
+        text = result(M1, body=f"> <@U1>\n> Permalink: [link]({M2})\n> From: x (ID: U1)")
+        self.assertEqual([m["key"] for m, _ in watch.mcp_mentions(text, "U1")], [K1])
+        self.assertEqual(watch.mcp_authors(THREAD),
+                         [("U2", "1796959275.819869"), ("U1", "1796960470.000001")])
+
+    def test_replied_in_the_thread_and_no_message_body(self):
+        thread = ({"channel_id": watch.slack_message(M2)["channel"], "message_ts": "1796959275.819869"},
+                  {"messages": THREAD})
+        events, replied, _ = self.updates([(self.SEARCH, {"results": result(M2, body="> <@U1> sensitive")})], [thread])
+        self.assertEqual(replied, {K2})
+        self.assertNotIn("sensitive", json.dumps(events))
+
+    def test_unread_thread_is_not_replied(self):
+        events, replied, _ = self.updates([(self.SEARCH, {"results": result(M2)})], [])
+        self.assertEqual((len(events), replied), (1, set()))
+        with redirect_stderr(io.StringIO()):
+            events, replied, _ = self.updates([(self.SEARCH, {"results": result(M2)})], watch.SlackMcpError("too large"))
+        self.assertEqual((len(events), replied), (1, set()))
+
+    def test_seen_mentions_do_not_read_threads(self):
+        _, _, run = self.updates([(self.SEARCH, {"results": result(M2)})], seen=[K2])
+        run.assert_called_once()
+
+    def test_missing_page_or_other_query_is_an_error(self):
+        more = {"results": result(M1), "pagination_info": "use cursor `c2`"}
+        for calls in ([(self.SEARCH, more)], [(dict(self.SEARCH, filters=""), {"results": ""})]):
+            with self.assertRaises(watch.SlackMcpError):
+                self.updates(calls)
+        events, _, _ = self.updates([(self.SEARCH, more), (dict(self.SEARCH, cursor="c2"), {"results": ""})], [])
+        self.assertEqual(len(events), 1)
+
+    def test_claude_calls_reads_tool_results_only(self):
+        name = "mcp__example-slack__slack_read_thread"
+
+        def stream(content, error=False):
+            rows = [{"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t", "name": name, "input": {"a": 1}}]}},
+                    {"type": "user", "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": "t", "is_error": error,
+                         "content": [{"type": "text", "text": content}]}]}},
+                    {"type": "result", "result": "done"}]
+            return subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, rows)), "")
+
+        with mock.patch.object(watch.subprocess, "run", return_value=stream('{"messages": "x"}')) as run:
+            self.assertEqual(watch.claude_calls(self.CFG, "slack_read_thread", "p", "."), [({"a": 1}, {"messages": "x"})])
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--allowedTools") + 1], name)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        with mock.patch.object(watch.subprocess, "run", return_value=stream("HTTP 401 Unauthorized", True)):
+            with self.assertRaises(watch.SlackMcpError) as caught:
+                watch.claude_calls(self.CFG, "slack_read_thread", "p", ".")
+        self.assertEqual(caught.exception.cause, "auth")
+
+    def test_config_selects_mcp_over_token(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(watch, "open_items", return_value=[]), \
+                mock.patch.object(watch, "slack_updates") as token, \
+                mock.patch.object(watch, "slack_mcp_updates", return_value=([], set())) as mcp:
+            (Path(root) / "watch.json").write_text(json.dumps({"slack_mcp": self.CFG}))
+            args = watch.argparse.Namespace(source="slack", dry_run=True)
+            self.assertEqual(watch.sync_once(args, Path(root), NOW, None), 0)
+            mcp.assert_called_once()
+            token.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

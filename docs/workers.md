@@ -94,6 +94,7 @@ lazygtd watch all --loop
   [検索](https://docs.slack.dev/reference/methods/search.messages/) と
   [対象のスレッドの読み取り](https://docs.slack.dev/reference/methods/conversations.replies/) ができる
   ユーザートークンが必要。直近 7 日のメンションを最大 1,000 件検索し、返信済みを除く。
+  トークンの代わりに [Claude Code の MCP](#slack-を-claude-code-の-mcp-で読む) でも読める。
   本文の代わりにリンクを登録する。取り込み後に返信したら、未編集のまま Inbox にある見張りの項目だけを済ませる。
 - 単発実行は時間帯を問わない。`--loop` は起動した端末で動き、既定では平日の現地時間
   9 時から 19 時まで 30 分ごとに確認する。停止は Ctrl+C。TUI から自動起動しない。
@@ -101,3 +102,21 @@ lazygtd watch all --loop
 - DB ごとの `<DBファイル名>.watch/` に履歴と状態を保存する。同じ場所の `watch.json` で
   `work_days`（月曜が 1）、`work_start`、`work_end`、`ignore_authors`、`quiet_branches`、
   `bot_authors` を指定できる。DB と同じく非公開で管理する。
+
+### Slack を Claude Code の MCP で読む
+
+Slack のユーザートークンを用意できないときは、Claude Code に入れた Slack の MCP サーバーで読める。
+見張りの `watch.json` に次を足す。あれば `LAZYGTD_SLACK_TOKEN` より優先する。
+
+```json
+{"slack_mcp": {"server": "example-slack", "user": "U0123456789", "model": "haiku"}}
+```
+
+- `server` はツール名 `mcp__<server>__slack_read_thread` の `<server>` の部分、`user` は自分の Slack の
+  ユーザー ID。`model` は省略すると `haiku`。
+- 1 回の確認で `claude -p` を 1 回、新しいメンションか、未編集の見張りの項目があればもう 1 回起動する。
+  その分の Claude の利用枠を使い、Slack の本文は Claude に渡る。
+- 許すのは `slack_search_public_and_private` と `slack_read_thread` だけ。公開・非公開チャンネルを検索し、DM は読まない。
+- 取り込む内容は、モデルの文章ではなくツールの結果から読む。検索を最後のページまで読めなければ、何も記録せず失敗にする。
+- 対応するのは、この 2 つのツールと同じ名前と出力の形を持つサーバーだけ。`claude` は `PATH` から探し、
+  `LAZYGTD_WATCH_CLAUDE` で変えられる。
