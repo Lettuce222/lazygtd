@@ -683,6 +683,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn written_words_skip_the_confirmation_only_when_configured() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let exe = dir.path().join("codex");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+cat > prompt
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
+echo '{"type":"turn.completed"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("agent.json");
+        let mut config =
+            serde_json::json!({"provider":"codex","executable":exe,"workspace":dir.path()});
+        fs::write(&path, config.to_string()).unwrap();
+        assert!(agent::Config::load(&path).unwrap().confirm_send);
+        config["confirm_send"] = false.into();
+        fs::write(&path, config.to_string()).unwrap();
+
+        let mut store = Sqlite::open(&db).unwrap();
+        let item = store.add_with_body("task", "", "user").unwrap();
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.profile_path = Some(db);
+        desk.agent_config = Some(agent::Config::load(&path).unwrap());
+        desk.focus_item(item.id);
+        // Asking to see the text still shows it and sends nothing.
+        press(&mut desk, 's');
+        assert!(matches!(desk.mode, Mode::SendConfirm(..)));
+        desk.key(KeyEvent::from(KeyCode::Esc));
+        assert!(desk.outgoing.is_none());
+
+        write(&mut desk, "direct request");
+        let start = Instant::now();
+        assert!(desk.outgoing.is_some(), "{}", desk.status);
+        while desk.outgoing.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+            desk.tick(Instant::now());
+        }
+        let prompt = fs::read_to_string(dir.path().join("prompt")).unwrap();
+        assert!(prompt.contains("direct request"), "{prompt}");
+        assert!(!desk.store.show(item.id).unwrap().pending_message);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pending_items_can_be_picked_and_sent_directly_after_reopening_with_codex() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();

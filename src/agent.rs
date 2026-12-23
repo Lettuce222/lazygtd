@@ -280,8 +280,14 @@ struct ConfigFile {
     dispatcher_auto: bool,
     #[serde(default)]
     inbox_review: bool,
+    #[serde(default = "enabled")]
+    confirm_send: bool,
     /// A display name for the agent in item details.
     name: Option<String>,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -334,6 +340,8 @@ pub struct Config {
     dispatcher_item: Option<i64>,
     dispatcher_auto: bool,
     pub inbox_review: bool,
+    /// Whether words just written in the TUI wait on the confirmation screen.
+    pub confirm_send: bool,
     name: Option<String>,
     workspaces: Vec<Candidate>,
     /// Set once the configuration is resolved for an item.
@@ -862,6 +870,7 @@ impl Config {
             dispatcher_item: config.dispatcher_item,
             dispatcher_auto: config.dispatcher_auto,
             inbox_review: config.inbox_review,
+            confirm_send: config.confirm_send,
             name: config.name,
             workspaces,
             workspace_name: None,

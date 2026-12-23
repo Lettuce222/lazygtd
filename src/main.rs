@@ -2137,7 +2137,14 @@ impl Desk {
             if !self.agents.on {
                 self.focus_held(id);
             }
-            self.confirm_send(id);
+            // A live review confirms its own scope, so it keeps the screen.
+            if self.review_settings.is_none()
+                && self.agent_config.as_ref().is_some_and(|c| !c.confirm_send)
+            {
+                self.send_now(id);
+            } else {
+                self.confirm_send(id);
+            }
         } else if self.direct_dispatch() {
             self.status = format!("#{id} に未送信で保存しました。{}", self.queue_hint());
         } else {
@@ -2184,12 +2191,13 @@ impl Desk {
         self.send_next = None;
     }
 
-    fn confirm_send(&mut self, id: i64) {
+    /// The item and the exact text to send, or None with the reason shown.
+    fn sendable(&mut self, id: i64) -> Option<(Item, String)> {
         if self.outgoing.is_some() {
             self.status = "別のエージェント実行が進行中です。送信はしていません".into();
-            return;
+            return None;
         }
-        match self.store.show(id).and_then(|item| {
+        let ready = self.store.show(id).and_then(|item| {
             if !dispatcher::reviewable(&item)
                 && !item.pending_message
                 && (item.assignee != "agent" || item.instructions.is_empty())
@@ -2197,12 +2205,21 @@ impl Desk {
                 return Err(StoreError::Invalid("送る指示がありません"));
             }
             Ok((item, self.store.agent_prompt(id)?))
-        }) {
-            Ok((item, prompt)) => {
-                self.reset_preview();
-                self.mode = Mode::SendConfirm(item, prompt);
-            }
-            Err(e) => self.status = e.to_string(),
+        });
+        ready.map_err(|e| self.status = e.to_string()).ok()
+    }
+
+    fn confirm_send(&mut self, id: i64) {
+        if let Some((item, prompt)) = self.sendable(id) {
+            self.reset_preview();
+            self.mode = Mode::SendConfirm(item, prompt);
+        }
+    }
+
+    /// Send without the confirmation screen (`"confirm_send": false`).
+    fn send_now(&mut self, id: i64) {
+        if let Some((item, prompt)) = self.sendable(id) {
+            self.launch(id, item.revision, prompt);
         }
     }
 
@@ -2211,20 +2228,23 @@ impl Desk {
         else {
             return;
         };
-        let steering = matches!(&self.mode, Mode::SendConfirm(item, _) if item.agent_active);
-        let config = match self
-            .store
-            .show(id)
-            .map_err(|e| e.to_string())
-            .and_then(|item| agent::resolve(&*self.store, &item, config).map_err(|e| e.to_string()))
-        {
-            Ok(config) => config,
-            Err(e) => {
-                self.mode = Mode::Desk;
-                self.status = e;
-                return;
-            }
-        };
+        let (steering, config) =
+            match self
+                .store
+                .show(id)
+                .map_err(|e| e.to_string())
+                .and_then(|item| {
+                    agent::resolve(&*self.store, &item, config)
+                        .map(|config| (item.agent_active, config))
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    self.mode = Mode::Desk;
+                    self.status = e;
+                    return;
+                }
+            };
         let (tx, rx) = mpsc::channel();
         self.outgoing = Some(rx);
         let settings = self.review_settings.clone();
