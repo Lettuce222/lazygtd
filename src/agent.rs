@@ -280,6 +280,8 @@ struct ConfigFile {
     dispatcher_auto: bool,
     #[serde(default)]
     inbox_review: bool,
+    #[serde(default)]
+    inbox_auto: bool,
     #[serde(default = "enabled")]
     confirm_send: bool,
     /// A display name for the agent in item details.
@@ -340,6 +342,8 @@ pub struct Config {
     dispatcher_item: Option<i64>,
     dispatcher_auto: bool,
     pub inbox_review: bool,
+    /// Whether an agent starts on each inbox item the user adds, unasked.
+    pub inbox_auto: bool,
     /// Whether words just written in the TUI wait on the confirmation screen.
     pub confirm_send: bool,
     name: Option<String>,
@@ -824,6 +828,9 @@ impl Config {
             .as_deref()
             .map(approval_hook_path)
             .transpose()?;
+        if config.inbox_auto && (config.inbox_review || config.dispatcher_item.is_some()) {
+            return Err("choose one of inbox_auto, inbox_review and dispatcher_item".into());
+        }
         if let Some(id) = config.dispatcher_item {
             if config.inbox_review {
                 return Err("choose either inbox_review or dispatcher_item".into());
@@ -870,6 +877,7 @@ impl Config {
             dispatcher_item: config.dispatcher_item,
             dispatcher_auto: config.dispatcher_auto,
             inbox_review: config.inbox_review,
+            inbox_auto: config.inbox_auto,
             confirm_send: config.confirm_send,
             name: config.name,
             workspaces,
@@ -1139,6 +1147,10 @@ impl Config {
 
     pub fn dispatcher_item(&self) -> Option<i64> {
         self.dispatcher_item
+    }
+
+    pub fn max_parallel(&self) -> usize {
+        self.max_parallel
     }
 
     pub fn dispatcher_auto(&self) -> bool {

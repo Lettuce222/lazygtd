@@ -2501,10 +2501,43 @@ impl Desk {
         text
     }
 
+    /// Every few seconds, start an agent on one inbox item the user added
+    /// (`"inbox_auto": true`). Items wait while `max_parallel` runs are busy;
+    /// one that cannot start keeps its message unsent and is not tried again.
+    fn start_inbox(&mut self, max_parallel: usize, now: Instant) {
+        if self.demo
+            || self.review_settings.is_some()
+            || self.outgoing.is_some()
+            || self.mode != Mode::Desk
+            || self.terminal.is_some()
+            || self
+                .last_dispatch
+                .is_some_and(|last| now.duration_since(last) < BACKGROUND_POLL)
+        {
+            return;
+        }
+        self.last_dispatch = Some(now);
+        match self.store.queue_inbox_start(max_parallel) {
+            Ok(Some(item)) => {
+                let _ = self.reload();
+                self.send_now(item.id);
+            }
+            Ok(None) => {}
+            Err(e) => self.status = format!("Inbox の自動着手: {e}"),
+        }
+    }
+
     /// Every few seconds, tell the dispatcher item about new inbox items.
     /// The message goes only to that item, and is shown on the usual
     /// confirmation screen unless `dispatcher_auto` is set.
     fn check_dispatch(&mut self, now: Instant) {
+        if let Some(max) = self
+            .agent_config
+            .as_ref()
+            .and_then(|c| c.inbox_auto.then(|| c.max_parallel()))
+        {
+            return self.start_inbox(max, now);
+        }
         if self.agent_config.as_ref().is_some_and(|c| c.inbox_review) {
             if !self.demo
                 && self.outgoing.is_none()

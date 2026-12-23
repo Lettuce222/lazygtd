@@ -240,6 +240,9 @@ pub trait Store {
     /// Queue one message on the dispatcher item listing the inbox items it
     /// was not told about yet, and remember them. None when there are none.
     fn queue_dispatch(&mut self, dispatcher: i64) -> Result<Option<(Item, Vec<i64>)>>;
+    /// Queue the start message on the oldest untouched inbox item the user
+    /// added. None when there is none or `max_parallel` runs are running.
+    fn queue_inbox_start(&mut self, max_parallel: usize) -> Result<Option<Item>>;
     /// The latest confirmed native session of an item for this provider and
     /// workspace, so a dispatcher keeps one conversation.
     fn item_session(&self, id: i64, provider: &str, workspace: &str) -> Result<Option<String>>;
@@ -1805,6 +1808,24 @@ impl Store for Sqlite {
         crate::dispatcher::mark_seen(&tx, dispatcher, &ids)?;
         tx.commit()?;
         Ok(Some((item, ids)))
+    }
+
+    fn queue_inbox_start(&mut self, max_parallel: usize) -> Result<Option<Item>> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::background::count_running(&tx)? >= max_parallel {
+            return Ok(None);
+        }
+        for id in crate::dispatcher::untouched(&tx)? {
+            if crate::dispatcher::reviewable(&show(&tx, id)?) {
+                let text = crate::dispatcher::INBOX_START;
+                let item = add_message(&tx, id, text, "system:inbox")?;
+                tx.commit()?;
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
     }
 
     fn item_session(&self, id: i64, provider: &str, workspace: &str) -> Result<Option<String>> {

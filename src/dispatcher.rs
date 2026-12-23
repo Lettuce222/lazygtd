@@ -17,6 +17,9 @@ CREATE TABLE dispatch_seen (
 /// previewed before any message is saved or any external agent is started.
 pub const INBOX_REVIEW: &str = "この Inbox 項目を整理してください。質問には答え、依頼には次の行動を提案し、メモなら参考資料として要約してください。判断が必要なら一つ質問してください。外部への投稿や変更はしないでください。";
 
+/// `inbox_auto` starts an agent with this on each item the user adds.
+pub const INBOX_START: &str = "この Inbox 項目に着手してください。質問には調べて答え、依頼は手元でできるところまで進めて結果を報告し、メモなら要約と次の行動を示してください。判断が必要なら一つ質問してください。外部への投稿や変更は、承認を得るまでしないでください。";
+
 pub fn reviewable(item: &Item) -> bool {
     item.box_id == "inbox"
         && !item.done
@@ -36,6 +39,21 @@ pub fn unseen(c: &Connection, dispatcher: i64) -> Result<Vec<(i64, String)>> {
     )?;
     Ok(stmt
         .query_map([dispatcher], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Inbox items the user added that no agent and no message has touched, oldest
+/// first. Items added by `--by NAME` (such as the watcher's) carry other
+/// people's words, so they never start an agent by themselves.
+pub fn untouched(c: &Connection) -> Result<Vec<i64>> {
+    let mut stmt = c.prepare(
+        "SELECT id FROM item i WHERE box_id='inbox' AND done=0 AND archived=0
+         AND EXISTS(SELECT 1 FROM event WHERE item_id=i.id AND kind='add' AND actor='user')
+         AND NOT EXISTS(SELECT 1 FROM task_message WHERE item_id=i.id)
+         AND NOT EXISTS(SELECT 1 FROM agent_run WHERE item_id=i.id) ORDER BY id",
+    )?;
+    Ok(stmt
+        .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 

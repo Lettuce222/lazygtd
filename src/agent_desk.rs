@@ -733,6 +733,76 @@ echo '{"type":"turn.completed"}'
 
     #[cfg(unix)]
     #[test]
+    fn inbox_auto_starts_only_items_the_user_added_once_each() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let exe = dir.path().join("codex");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+cat >> prompt
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
+echo '{"type":"turn.completed"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("agent.json");
+        let mut config = serde_json::json!({"provider":"codex","executable":exe,
+            "workspace":dir.path(),"inbox_auto":true,"inbox_review":true});
+        fs::write(&path, config.to_string()).unwrap();
+        assert!(agent::Config::load(&path).is_err());
+        config.as_object_mut().unwrap().remove("inbox_review");
+        fs::write(&path, config.to_string()).unwrap();
+
+        let mut store = Sqlite::open(&db).unwrap();
+        let mut add = |title: &str, actor: &str| {
+            let body = format!("{title} body");
+            store.add_with_body(title, &body, actor).unwrap()
+        };
+        let watched = add("from outside", "agent:lazygtd-watch");
+        let first = add("first", "user");
+        let second = add("second", "user");
+        let later = add("later", "user");
+        store
+            .move_to(later.id, later.revision, "someday", "user")
+            .unwrap();
+        // A busy slot leaves the items untouched.
+        assert!(store.queue_inbox_start(0).unwrap().is_none());
+        assert!(store.conversation(first.id).unwrap().is_empty());
+
+        let mut desk = Desk::new(Box::new(store), false).unwrap();
+        desk.profile_path = Some(db);
+        desk.agent_config = Some(agent::Config::load(&path).unwrap());
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            now += BACKGROUND_POLL;
+            desk.tick(now);
+            assert_eq!(desk.mode, Mode::Desk);
+            let start = Instant::now();
+            while desk.outgoing.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+                desk.tick(now);
+            }
+        }
+        for id in [first.id, second.id] {
+            let turns = desk.store.conversation(id).unwrap();
+            assert_eq!(turns.len(), 2, "{}", desk.status);
+            assert_eq!(turns[0].body, dispatcher::INBOX_START);
+            assert_eq!(turns[1].body, "answer");
+        }
+        for id in [watched.id, later.id] {
+            assert!(desk.store.conversation(id).unwrap().is_empty());
+        }
+        let prompt = fs::read_to_string(dir.path().join("prompt")).unwrap();
+        assert!(prompt.contains("first body") && prompt.contains("second body"));
+        assert_eq!(prompt.matches(dispatcher::INBOX_START).count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pending_items_can_be_picked_and_sent_directly_after_reopening_with_codex() {
         use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
