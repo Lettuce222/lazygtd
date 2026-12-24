@@ -57,15 +57,6 @@ pub fn valid_handle(handle: &str) -> bool {
         && !handle.starts_with('-')
 }
 
-pub fn count_running(c: &Connection) -> Result<usize> {
-    let n: i64 = c.query_row(
-        "SELECT count(*) FROM agent_run WHERE state='running'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(usize::try_from(n).unwrap_or(usize::MAX))
-}
-
 pub fn reserve(c: &Connection, run: i64, item: i64) -> Result<String> {
     let name = name(item, run);
     c.execute(

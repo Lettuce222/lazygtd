@@ -198,7 +198,7 @@ pub trait Store {
         provider: &str,
         scope: crate::sessions::Request<'_>,
     ) -> Result<()>;
-    /// Start a background run unless `max_parallel` runs are already running.
+    /// Start a background run.
     /// Returns the run and the session name to launch it under.
     fn start_background_run(
         &mut self,
@@ -206,18 +206,17 @@ pub trait Store {
         rev: i64,
         provider: &str,
         scope: Option<crate::sessions::Request<'_>>,
-        max_parallel: usize,
     ) -> Result<(i64, String)>;
     fn bind_background(&mut self, run: i64, handle: &str) -> Result<()>;
     fn set_background_session(&mut self, run: i64, session: &str) -> Result<()>;
     /// Start a run whose whole input is the answer to `question`, resuming
-    /// the asking run's session. `max_parallel` is set for a background run.
+    /// the asking run's session. `background` reserves a session name.
     fn start_answer_run(
         &mut self,
         question: i64,
         provider: &str,
         scope: Option<crate::sessions::Request<'_>>,
-        max_parallel: Option<usize>,
+        background: bool,
     ) -> Result<(i64, Option<String>)>;
     /// Provider, workspace and confirmed native session of a finished run.
     fn run_session(&self, run: i64) -> Result<Option<(String, String, Option<String>)>>;
@@ -1646,16 +1645,10 @@ impl Store for Sqlite {
         rev: i64,
         provider: &str,
         scope: Option<crate::sessions::Request<'_>>,
-        max_parallel: usize,
     ) -> Result<(i64, String)> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if crate::background::count_running(&tx)? >= max_parallel {
-            return Err(StoreError::Invalid(
-                "max_parallel runs are already running; wait for one to finish",
-            ));
-        }
         let run = start_run(&tx, id, rev, provider, scope)?;
         let name = crate::background::reserve(&tx, run, id)?;
         tx.commit()?;
@@ -1675,7 +1668,7 @@ impl Store for Sqlite {
         question: i64,
         provider: &str,
         scope: Option<crate::sessions::Request<'_>>,
-        max_parallel: Option<usize>,
+        background: bool,
     ) -> Result<(i64, Option<String>)> {
         let tx = self
             .0
@@ -1692,13 +1685,6 @@ impl Store for Sqlite {
         let item = show(&tx, delivery.item_id)?;
         open_item(&item)?;
         require_idle(&tx, item.id)?;
-        if let Some(max) = max_parallel
-            && crate::background::count_running(&tx)? >= max
-        {
-            return Err(StoreError::Invalid(
-                "max_parallel runs are already running; wait for one to finish",
-            ));
-        }
         tx.execute("INSERT INTO agent_run(item_id,item_revision,provider,input,state) VALUES(?,?,?,?,'running')",
             params![item.id, item.revision, provider, text])?;
         let run = tx.last_insert_rowid();
@@ -1715,8 +1701,8 @@ impl Store for Sqlite {
         )?;
         let item = show(&tx, item.id)?;
         record(&tx, &item, "message", "system:answer")?;
-        let name = max_parallel
-            .map(|_| crate::background::reserve(&tx, run, item.id))
+        let name = background
+            .then(|| crate::background::reserve(&tx, run, item.id))
             .transpose()?;
         questions::set_delivery(&tx, question, "pending", None, Some(run))
             .map_err(question_error)?;

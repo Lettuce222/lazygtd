@@ -962,7 +962,6 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
 
     let preview = json(lazygtd(&["agent-preview", &first, config_arg]));
     assert_eq!(preview["background"], true);
-    assert_eq!(preview["max_parallel"], 1);
 
     let run = json(lazygtd(&["agent-run", &first, "2", config_arg, "--send"]));
     assert_eq!(run["state"], "running");
@@ -976,12 +975,14 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
     let dash = args.iter().position(|a| *a == "--").unwrap();
     assert!(args[dash + 1..].join("\n").contains("synthetic directions"));
 
-    // The limit counts runs that are still running in the background.
-    fails(
-        lazygtd(&["agent-run", &second, "2", config_arg, "--send"]),
-        "max_parallel",
+    // Another item starts while the first is still running.
+    let run = json(lazygtd(&["agent-run", &second, "2", config_arg, "--send"]));
+    assert_eq!(run["state"], "running");
+    assert_eq!(run["background"], "bg00001");
+    assert_eq!(
+        json(lazygtd(&["agent-status", &first, config_arg]))["state"],
+        "running"
     );
-    assert!(json(lazygtd(&["agent-status", &second])).is_null());
     fails(
         lazygtd(&["agent-cleanup", &first, &run_id, config_arg]),
         "still running",
@@ -1030,10 +1031,7 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
         "already cleaned",
     );
 
-    // With the first run finished, the second may start. A session that
-    // disappears from the list ends its run as failed.
-    let run = json(lazygtd(&["agent-run", &second, "2", config_arg, "--send"]));
-    assert_eq!(run["state"], "running");
+    // A session that disappears from the list ends its run as failed.
     fs::write(root.join("sessions"), "").unwrap();
     let status = json(lazygtd(&["agent-status", &second, config_arg]));
     assert_eq!(status["state"], "failed");
@@ -1057,16 +1055,17 @@ fn background_runs_launch_finish_from_the_list_respect_the_limit_and_clean_up() 
     rejected(ephemeral, "set session_mode: persist");
     let mut foreground = base.clone();
     foreground["background"] = json!(false);
-    foreground["max_parallel"] = json!(2);
-    rejected(foreground, "max_parallel requires background");
-    let mut too_many = base.clone();
-    too_many["max_parallel"] = json!(99);
-    rejected(too_many, "max_parallel must be 1 to");
+    // Configurations written for the removed limit still load.
+    for mut old in [base.clone(), foreground] {
+        old["max_parallel"] = json!(99);
+        fs::write(&config, old.to_string()).unwrap();
+        let preview = json(lazygtd(&["agent-preview", &first, config_arg]));
+        assert!(preview.get("max_parallel").is_none());
+    }
 }
 
 /// A session that ends its turn with a question is listed as `blocked`. Its
-/// reply must reach the item and free its place under `max_parallel`, while
-/// one stopped at a tool call keeps running.
+/// reply must reach the item and end the run, while one stopped at a tool call keeps running.
 #[cfg(unix)]
 #[test]
 fn a_blocked_background_run_ends_only_when_its_turn_is_over() {
@@ -1148,8 +1147,6 @@ fn a_blocked_background_run_ends_only_when_its_turn_is_over() {
         "me",
         "the owner has the turn"
     );
-    // max_parallel is 1, so this starts only once the first run has ended.
-    start("Synthetic next");
 }
 
 #[cfg(unix)]
@@ -1196,7 +1193,7 @@ echo '{"type":"turn.completed"}'
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = json!({"provider":"codex","executable":exe,"workspace":root.join("default"),
         "workspaces":[{"name":"picked","path":workspace}],"session_mode":"persist",
-        "background":true, "max_parallel":1});
+        "background":true});
     fs::create_dir(root.join("default")).unwrap();
     let write = |v: &Value| fs::write(root.join("agent.json"), v.to_string()).unwrap();
     write(&config);
@@ -1204,8 +1201,6 @@ echo '{"type":"turn.completed"}'
     json(call(&["add", "first"]));
     json(call(&["meta", "1", "1", "workspace", "picked"]));
     json(call(&["message", "1", "2", "synthetic-private"]));
-    json(call(&["add", "second"]));
-    json(call(&["message", "2", "1", "queued"]));
     let preview = json(call(&["agent-preview", "1", "agent.json"]));
     assert_eq!(preview["mode"], "read-only");
     let started = json(call(&["agent-run", "1", "3", "agent.json", "--send"]));
@@ -1234,11 +1229,6 @@ echo '{"type":"turn.completed"}'
     );
     let args = fs::read_to_string(workspace.join("args")).unwrap();
     assert!(args.contains("read-only") && !args.contains("synthetic-private"));
-    fails(
-        call(&["agent-run", "2", "2", "agent.json", "--send"]),
-        "max_parallel",
-    );
-    assert_eq!(json(call(&["show", "2"]))["pending_message"], true);
     // Even a Claude poll on the same DB must leave this run alone.
     let mut claude = config.clone();
     claude["provider"] = json!("claude");

@@ -271,7 +271,9 @@ struct ConfigFile {
     background: bool,
     #[serde(default)]
     worker_hooks: bool,
-    max_parallel: Option<usize>,
+    /// No longer used; accepted so existing configurations still load.
+    #[serde(default, rename = "max_parallel")]
+    _max_parallel: serde::de::IgnoredAny,
     #[serde(default)]
     workspaces: Vec<WorkspaceFile>,
     on_approval: Option<PathBuf>,
@@ -329,7 +331,6 @@ pub struct Config {
     resume_session: Option<String>,
     background: bool,
     worker_hooks: bool,
-    max_parallel: usize,
     /// Where Claude Code keeps transcripts (`projects/*/<session>.jsonl`).
     claude_home: Option<PathBuf>,
     default_workspace: PathBuf,
@@ -349,9 +350,6 @@ pub struct Config {
     worktree: Option<String>,
     plan: Option<worktree::Plan>,
 }
-
-/// Upper bound for `max_parallel`.
-const MAX_PARALLEL: usize = 16;
 
 const SESSION_WARNING: &str = "保存型: CLIの既定プロフィールに履歴を保存します。再開時は、今回の入力以外に以前の会話やツール出力も送信対象になり得ます。";
 pub const TRUST_WARNING: &str = "実験機能: 公式CLIと信頼できる環境のみ。CLIや管理設定はプレビューにない情報を読み取り、送信できる場合があります。";
@@ -572,10 +570,7 @@ impl Config {
                 Provider::Codex => "lazygtd が codex exec の結果を記録",
                 _ => "claude agents の一覧で完了を確認",
             };
-            format!(
-                "\nバックグラウンド: 有効（同時に {} 件まで。{method}）",
-                self.max_parallel
-            )
+            format!("\nバックグラウンド: 有効（{method}）")
         } else {
             String::new()
         };
@@ -807,14 +802,6 @@ impl Config {
                 );
             }
         }
-        let max_parallel = match config.max_parallel {
-            None => 1,
-            Some(_) if !config.background => {
-                return Err("max_parallel requires background: true".into());
-            }
-            Some(n) if (1..=MAX_PARALLEL).contains(&n) => n,
-            Some(_) => return Err(format!("max_parallel must be 1 to {MAX_PARALLEL}").into()),
-        };
         let claude_home = match config.provider {
             Provider::Claude => crate::progress::claude_home(config.inherit_env),
             _ => None,
@@ -863,7 +850,6 @@ impl Config {
             resume_session: config.resume_session,
             background: config.background,
             worker_hooks: config.worker_hooks,
-            max_parallel,
             claude_home,
             default_workspace: workspace.clone(),
             on_approval,
@@ -1217,7 +1203,7 @@ pub fn preview(store: &dyn Store, id: i64, config: &Config) -> Result<()> {
             "rules_file": config.rules_file, "inherit_env": config.inherit_env,
             "session_mode": config.session_mode, "resume_session": config.resume_session,
             "dispatcher_item": config.dispatcher_item,
-            "background": config.background, "max_parallel": config.background.then_some(config.max_parallel),
+            "background": config.background,
             "history_warning": config.history_warning()
         }))?
     );
@@ -1271,13 +1257,7 @@ pub fn run_verified(
         return Ok(store.latest_run(id)?);
     }
     if config.background {
-        let (run, name) = store.start_background_run(
-            id,
-            rev,
-            config.provider.name(),
-            scope,
-            config.max_parallel,
-        )?;
+        let (run, name) = store.start_background_run(id, rev, config.provider.name(), scope)?;
         return launch_background(store, id, run, &name, config, expected);
     }
     let cmd = config.command()?;
@@ -1399,12 +1379,8 @@ pub fn deliver(
             store.check_session(id, config.provider.name(), scope)?;
         }
         let cmd = (!config.background).then(|| config.command()).transpose()?;
-        let (run, name) = store.start_answer_run(
-            question,
-            config.provider.name(),
-            scope,
-            config.background.then_some(config.max_parallel),
-        )?;
+        let (run, name) =
+            store.start_answer_run(question, config.provider.name(), scope, config.background)?;
         match (cmd, name) {
             (_, Some(name)) => launch_background(store, id, run, &name, &config, None),
             (Some(cmd), None) => foreground(store, id, run, cmd, &config, scope, None),
@@ -1418,7 +1394,6 @@ pub fn deliver(
             store.set_delivery(question, "sent", None, Some(run))?;
             Ok(store.latest_run(id)?)
         }
-        Err(e) if e.to_string().starts_with("max_parallel") => Err(e),
         Err(e) => {
             store.set_delivery(question, "failed", Some(&e.to_string()), None)?;
             Err(e)

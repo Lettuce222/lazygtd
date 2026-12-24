@@ -227,7 +227,6 @@ Install and authenticate Codex separately.
   "executable": "/home/me/.local/bin/codex",
   "workspace": "/home/me/src/project",
   "background": true,
-  "max_parallel": 2,
   "inbox_review": true
 }
 ```

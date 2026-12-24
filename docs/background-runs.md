@@ -1,8 +1,8 @@
 # バックグラウンドで並べて動かす
 
 Codex と Claude Code は、`background` を有効にすると TUI を閉じても実行が続く。
-`max_parallel` は DB 内で同時に動かせる件数（1〜16、既定 1）。上限に達したら
-新たな起動は断る。同じ項目で同時に動かせる実行は 1 つ。
+同時に動かせる件数に上限はない。同じ項目で同時に動かせる実行は 1 つ。
+以前の設定にある `max_parallel` は無視する。
 
 ## Codex
 
@@ -16,8 +16,7 @@ Codex と Claude Code は、`background` を有効にすると TUI を閉じて�
   "executable": "/absolute/path/to/codex",
   "workspace": "/absolute/path/to/workspace",
   "mode": "readonly",
-  "background": true,
-  "max_parallel": 2
+  "background": true
 }
 ```
 
@@ -43,8 +42,7 @@ Codex と Claude Code は、`background` を有効にすると TUI を閉じて�
   "workspace": "/absolute/path/to/trusted/project",
   "mode": "trusted",
   "session_mode": "persist",
-  "background": true,
-  "max_parallel": 2
+  "background": true
 }
 ```
 
@@ -65,7 +63,7 @@ Codex と Claude Code は、`background` を有効にすると TUI を閉じて�
     `CLAUDE_CONFIG_DIR`）の最後の assistant の文から取る。読めなければ、
     `claude logs <id>` で確かめるよう書く。
   - `blocked` で、記録が assistant の文で終わっている: 質問などで発言を終えて、返事を待っている。
-    `done` と同じく最後の返事を取り込んで実行を終わりにし、`max_parallel` の枠を空ける。
+    `done` と同じく最後の返事を取り込んで実行を終わりにする。
     返事は lazygtd の項目に書く。
   - それ以外の `blocked`（ツールの許可や選択を待っている、記録を読めないなど）: 実行は動いたまま、
     activity を `blocked` にする。`claude attach <id>` で答える。
