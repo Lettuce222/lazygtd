@@ -18,7 +18,6 @@ Unix では自分だけが読み書きできるようにする。例では通常
   "workspace": "/home/me/notes",
   "mode": "readonly",
   "background": true,
-  "max_parallel": 2,
   "workspaces": [
     {"name": "app", "path": "/home/me/src/app", "worktree": true, "worker": true}
   ]
